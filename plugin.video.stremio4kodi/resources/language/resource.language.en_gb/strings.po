@@ -1,0 +1,77 @@
+# Kodi Media Center language file
+# Addon Name: Stremio for Kodi
+# Addon id: plugin.video.stremio4kodi
+# Addon Provider: stremio4kodi
+msgid ""
+msgstr ""
+"Project-Id-Version: Stremio for Kodi\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-08-09 19:00+0000\n"
+"PO-Revision-Date: 2026-08-09 19:00+0000\n"
+"Last-Translator: Stremio4Kodi\n"
+"Language-Team: English\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Language: en\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgctxt "#32001"
+msgid "Movies"
+msgstr "Movies"
+
+msgctxt "#32002"
+msgid "Series"
+msgstr "Series"
+
+msgctxt "#32003"
+msgid "Search"
+msgstr "Search"
+
+msgctxt "#32004"
+msgid "Favorites"
+msgstr "Favorites"
+
+msgctxt "#32005"
+msgid "History"
+msgstr "History"
+
+msgctxt "#32006"
+msgid "Settings"
+msgstr "Settings"
+
+msgctxt "#32010"
+msgid "No streams found"
+msgstr "No streams found"
+
+msgctxt "#32011"
+msgid "Loading streams..."
+msgstr "Loading streams..."
+
+msgctxt "#32012"
+msgid "Cache cleared"
+msgstr "Cache cleared"
+
+msgctxt "#32013"
+msgid "Continue Watching"
+msgstr "Continue Watching"
+
+msgctxt "#32014"
+msgid "My Library & Lists"
+msgstr "My Library & Lists"
+
+msgctxt "#32015"
+msgid "Tools & Settings"
+msgstr "Tools & Settings"
+
+msgctxt "#32016"
+msgid "Stremio Addons Manager"
+msgstr "Stremio Addons Manager"
+
+msgctxt "#32017"
+msgid "Search via Phone (QR)"
+msgstr "Search via Phone (QR)"
+
+msgctxt "#32018"
+msgid "Search cancelled"
+msgstr "Search cancelled"

@@ -1,69 +1,111 @@
-import os
-import zipfile
 import hashlib
-import xml.etree.ElementTree as ET
+import os
 import shutil
+import xml.etree.ElementTree as ET
+import zipfile
 
 # Paths
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
-ADDONS = [
-    {"id": "plugin.video.stremio4kodi", "path": os.path.join(REPO_DIR, "..", "plugin.video.stremio4kodi")},
-    {"id": "repository.sonvice", "path": os.path.join(REPO_DIR, "repository.sonvice")},
-    {"id": "service.subtitles.opensubtitles-stremio", "path": os.path.join(REPO_DIR, "..", "service.subtitles.opensubtitles-stremio")}
+ADDON_IDS = [
+    "plugin.video.stremio4kodi",
+    "repository.sonvice",
+    "service.subtitles.opensubtitles-stremio",
 ]
 ROOT_EXPORTS = ["repository.sonvice", "plugin.video.stremio4kodi"]
 EXTRA_EXPORTS = [
     {
         "addon_id": "plugin.video.stremio4kodi",
         "version": "3.7.33",
-        "label": "plugin.video.stremio4kodi-3.7.33.zip"
+        "label": "plugin.video.stremio4kodi-3.7.33.zip",
     }
 ]
 OUTPUT_DIR = os.path.join(REPO_DIR, "repo")
 
+EXCLUDE_DIRS = {
+    ".git",
+    ".github",
+    ".antigravitycli",
+    "__pycache__",
+    "repo",
+    "tests",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "MagicMock",
+}
+EXCLUDE_EXTS = (".zip", ".pdf", ".md", ".pyc", ".pyo")
+EXCLUDE_EXACT = {"pyproject.toml", "Makefile", "requirements-dev.txt", "vulture_whitelist.py"}
+
+
+def _resolve_addon_path(addon_id):
+    """Locate an addon source directory (checking sibling ../<id> first, then ./<id>)."""
+    candidates = [
+        os.path.join(REPO_DIR, "..", addon_id),
+        os.path.join(REPO_DIR, addon_id),
+    ]
+    for path in candidates:
+        if os.path.exists(os.path.join(path, "addon.xml")):
+            return os.path.abspath(path)
+    return None
+
+
+def _load_existing_addons_xml(addons_xml_path):
+    """Return {addon_id: Element} from existing repo/addons.xml to preserve external packaged addons."""
+    existing = {}
+    if not os.path.exists(addons_xml_path):
+        return existing
+    try:
+        tree = ET.parse(addons_xml_path)
+        for elem in tree.getroot().findall("addon"):
+            aid = elem.attrib.get("id")
+            if aid:
+                existing[aid] = elem
+    except Exception:
+        pass
+    return existing
+
+
 def generate_repo():
     if not os.path.exists(OUTPUT_DIR):
         os.makedirs(OUTPUT_DIR)
-        
-    # We will build a manual root element to avoid XML declaration issues
+
+    addons_xml_path = os.path.join(OUTPUT_DIR, "addons.xml")
+    existing_xml_entries = _load_existing_addons_xml(addons_xml_path)
+
     addons_xml = ET.Element("addons")
-    
-    for addon in ADDONS:
-        addon_id = addon["id"]
-        addon_path = addon["path"]
-        
-        if not os.path.exists(addon_path):
-            print(f"Skipping {addon_id}, path not found: {addon_path}")
+    resolved_addons = []
+
+    for addon_id in ADDON_IDS:
+        addon_path = _resolve_addon_path(addon_id)
+        resolved_addons.append({"id": addon_id, "path": addon_path})
+
+        if not addon_path:
+            print(f"Source not found for {addon_id}; preserving existing index entry if present.")
+            if addon_id in existing_xml_entries:
+                addons_xml.append(existing_xml_entries[addon_id])
             continue
-            
-        # Parse addon.xml
+
         xml_path = os.path.join(addon_path, "addon.xml")
         tree = ET.parse(xml_path)
         root = tree.getroot()
         version = root.attrib["version"]
-        
-        # Append to master xml
+
         addons_xml.append(root)
-        
-        # Create output directory for this addon
+
         addon_out_dir = os.path.join(OUTPUT_DIR, addon_id)
         if not os.path.exists(addon_out_dir):
             os.makedirs(addon_out_dir)
-            
-        # Copy assets (icon, fanart) if they exist
+
         for asset in ["icon.png", "fanart.jpg"]:
-            # Check in addon_path directly
             src = os.path.join(addon_path, asset)
             if not os.path.exists(src):
-                # Also check in resources/media
                 src = os.path.join(addon_path, "resources", "media", asset)
             if os.path.exists(src):
                 shutil.copy(src, os.path.join(addon_out_dir, asset))
-                
-        # Zip addon
+
         zip_name = f"{addon_id}-{version}.zip"
         zip_path = os.path.join(addon_out_dir, zip_name)
-        
+
         # Clean up previous v4 zips in addon_out_dir (each v4 release replaces the previous one, keeping v3)
         for existing_file in os.listdir(addon_out_dir):
             if existing_file.endswith(".zip"):
@@ -76,53 +118,53 @@ def generate_repo():
                     except Exception:
                         pass
 
-        # Remove old zip to avoid packing it inside or other issues
         if os.path.exists(zip_path):
             os.remove(zip_path)
-            
+
         print(f"Packaging {addon_id} v{version} into {zip_name}...")
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
             for root_dir, dirs, files in os.walk(addon_path):
-                # Skip git, cache, github and build files
                 parts = os.path.normpath(root_dir).split(os.sep)
-                if any(x in parts for x in [".git", ".github", ".antigravitycli", "__pycache__", "repo"]):
+                if any(x in parts for x in EXCLUDE_DIRS):
                     continue
-                dirs[:] = sorted([d for d in dirs if d not in [".git", ".github", ".antigravitycli", "__pycache__", "repo"]])
-                
+                dirs[:] = sorted([d for d in dirs if d not in EXCLUDE_DIRS])
+
                 rel_dir = os.path.relpath(root_dir, os.path.dirname(addon_path))
                 if rel_dir != ".":
                     z.write(root_dir, rel_dir)
 
                 for file in sorted(files):
-                    if file.startswith(".") or file.endswith(".zip") or file.endswith(".pdf") or file.endswith(".md"):
+                    if (
+                        file.startswith(".")
+                        or file.endswith(EXCLUDE_EXTS)
+                        or file in EXCLUDE_EXACT
+                    ):
                         continue
                     full_path = os.path.join(root_dir, file)
                     rel_path = os.path.relpath(full_path, os.path.dirname(addon_path))
                     z.write(full_path, rel_path)
-                    
+
     # Write addons.xml
-    addons_xml_path = os.path.join(OUTPUT_DIR, "addons.xml")
     xml_str = ET.tostring(addons_xml, encoding="utf-8")
-    
-    # Pretty print XML manually to avoid minidom issues in python 3
     from xml.dom import minidom
     dom = minidom.parseString(xml_str)
     pretty_xml = dom.toprettyxml(indent="    ", encoding="utf-8")
-    
-    with open(addons_xml_path, "wb") as f:
-        f.write(pretty_xml)
-        
+    # Remove redundant blank lines generated by toprettyxml when re-serializing preserved elements
+    cleaned_lines = [line for line in pretty_xml.decode("utf-8").splitlines() if line.strip()]
+    with open(addons_xml_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(cleaned_lines) + "\n")
+
     # Write addons.xml.md5
     md5 = hashlib.md5()
     with open(addons_xml_path, "rb") as f:
         md5.update(f.read())
-    with open(addons_xml_path + ".md5", "w") as f:
+    with open(addons_xml_path + ".md5", "w", encoding="utf-8") as f:
         f.write(md5.hexdigest())
-        
+
     # Delete old zips in root to avoid version accumulation, preserving allowed extra exports
     allowed_root_zips = set()
-    for addon in ADDONS:
-        if addon["id"] in ROOT_EXPORTS and os.path.exists(addon["path"]):
+    for addon in resolved_addons:
+        if addon["id"] in ROOT_EXPORTS and addon["path"]:
             xml_path = os.path.join(addon["path"], "addon.xml")
             if os.path.exists(xml_path):
                 tree = ET.parse(xml_path)
@@ -136,9 +178,9 @@ def generate_repo():
                 os.remove(os.path.join(REPO_DIR, file))
             except Exception:
                 pass
-        
-    # Clean up obsolete addon directories in repo/ (e.g. removed addons)
-    active_ids = {addon["id"] for addon in ADDONS}
+
+    # Clean up obsolete addon directories in repo/
+    active_ids = set(ADDON_IDS)
     for item in os.listdir(OUTPUT_DIR):
         item_path = os.path.join(OUTPUT_DIR, item)
         if os.path.isdir(item_path) and item not in active_ids:
@@ -146,31 +188,26 @@ def generate_repo():
             shutil.rmtree(item_path)
 
     # Copy primary installer zips and extra exports to root for flat File Manager index
-    for addon in ADDONS:
+    for addon in resolved_addons:
         addon_id = addon["id"]
-        if addon_id not in ROOT_EXPORTS:
+        if addon_id not in ROOT_EXPORTS or not addon["path"]:
             continue
-        addon_path = addon["path"]
-        if not os.path.exists(addon_path):
-            continue
-        xml_path = os.path.join(addon_path, "addon.xml")
+        xml_path = os.path.join(addon["path"], "addon.xml")
         tree = ET.parse(xml_path)
-        root = tree.getroot()
-        version = root.attrib["version"]
-        
+        version = tree.getroot().attrib["version"]
+
         src_zip = os.path.join(OUTPUT_DIR, addon_id, f"{addon_id}-{version}.zip")
         dest_zip = os.path.join(REPO_DIR, f"{addon_id}-{version}.zip")
         if os.path.exists(src_zip):
             shutil.copy(src_zip, dest_zip)
 
-    # Copy extra exports from repo/ to root
     for extra in EXTRA_EXPORTS:
         extra_zip = f"{extra['addon_id']}-{extra['version']}.zip"
-        src_extra = os.path.join(OUTPUT_DIR, extra['addon_id'], extra_zip)
+        src_extra = os.path.join(OUTPUT_DIR, extra["addon_id"], extra_zip)
         dest_extra = os.path.join(REPO_DIR, extra_zip)
         if os.path.exists(src_extra) and not os.path.exists(dest_extra):
             shutil.copy(src_extra, dest_extra)
-        
+
     # Write index.html for Kodi File Manager Add Source
     index_path = os.path.join(REPO_DIR, "index.html")
     html_content = """<!DOCTYPE html>
@@ -197,16 +234,14 @@ def generate_repo():
     <p>Añade esta URL en el Gestor de Archivos de Kodi para instalar el repositorio o descargar los complementos:</p>
     <ul>
 """
-    # Sort exports so repository is displayed first (recommended entry point for users)
     ordered_exports = ["repository.sonvice", "plugin.video.stremio4kodi"]
     for export_id in ordered_exports:
-        match = next((a for a in ADDONS if a["id"] == export_id), None)
-        if not match or not os.path.exists(match["path"]):
+        match = next((a for a in resolved_addons if a["id"] == export_id), None)
+        if not match or not match["path"]:
             continue
         xml_path = os.path.join(match["path"], "addon.xml")
         tree = ET.parse(xml_path)
-        root = tree.getroot()
-        version = root.attrib["version"]
+        version = tree.getroot().attrib["version"]
         zip_rel_path = f"{export_id}-{version}.zip"
         tag_class = "tag-repo" if "repository" in export_id else "tag-latest"
         tag_text = "Repositorio (Recomendado)" if "repository" in export_id else f"v{version} (Última Versión)"
@@ -216,14 +251,15 @@ def generate_repo():
         extra_zip = f"{extra['addon_id']}-{extra['version']}.zip"
         tag_desc = f"v{extra['version']} (Versión Antigua)"
         html_content += f'        <li><a href="{extra_zip}">{extra_zip}</a><span class="tag tag-legacy">{tag_desc}</span></li>\n'
-        
+
     html_content += """    </ul>
 </body>
 </html>"""
     with open(index_path, "w", encoding="utf-8") as f:
         f.write(html_content)
-        
+
     print("Repository generation complete with flat index.html!")
+
 
 if __name__ == "__main__":
     generate_repo()

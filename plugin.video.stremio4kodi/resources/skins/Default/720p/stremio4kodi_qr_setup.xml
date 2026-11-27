@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="utf-8"?>
+<window type="dialog">
+  <defaultcontrol always="true">100</defaultcontrol>
+  <controls>
+    <!-- Fondo 100% opaco oscurecido -->
+    <control type="image" id="198">
+      <left>0</left>
+      <top>0</top>
+      <width>1280</width>
+      <height>720</height>
+      <texture>overlay.png</texture>
+    </control>
+
+    <!-- Tarjeta principal del diálogo 100% opaca -->
+    <control type="image" id="199">
+      <left>120</left>
+      <top>60</top>
+      <width>1040</width>
+      <height>600</height>
+      <texture>card_bg.png</texture>
+    </control>
+
+    <!-- Icono nativo de red en la cabecera -->
+    <control type="image">
+      <left>160</left>
+      <top>85</top>
+      <width>42</width>
+      <height>42</height>
+      <aspectratio>keep</aspectratio>
+      <texture>DefaultNetwork.png</texture>
+    </control>
+
+    <!-- Título principal -->
+    <control type="label">
+      <left>215</left>
+      <top>85</top>
+      <width>870</width>
+      <height>30</height>
+      <font>font24_title</font>
+      <textcolor>FF00E5FF</textcolor>
+      <label>Configuración desde el Móvil</label>
+    </control>
+
+    <!-- Subtítulo -->
+    <control type="label">
+      <left>215</left>
+      <top>118</top>
+      <width>870</width>
+      <height>20</height>
+      <font>font12</font>
+      <textcolor>FF9AB3DB</textcolor>
+      <label>Escanea el código QR con tu teléfono o accede a la URL en tu navegador</label>
+    </control>
+
+    <!-- Línea divisoria -->
+    <control type="image">
+      <left>160</left>
+      <top>150</top>
+      <width>960</width>
+      <height>2</height>
+      <texture>btn_nofocus.png</texture>
+    </control>
+
+    <!-- Imagen del Código QR -->
+    <control type="image" id="200">
+      <left>160</left>
+      <top>170</top>
+      <width>320</width>
+      <height>320</height>
+      <aspectratio>keep</aspectratio>
+      <texture>$INFO[Window.Property(stremio4kodi.qr)]</texture>
+    </control>
+
+    <!-- Estado en vivo debajo del QR -->
+    <control type="label" id="203">
+      <left>150</left>
+      <top>505</top>
+      <width>340</width>
+      <height>30</height>
+      <font>font12</font>
+      <align>center</align>
+      <textcolor>FFFFDD00</textcolor>
+      <label>• Esperando conexión del móvil...</label>
+    </control>
+
+    <!-- Instrucciones paso a paso -->
+    <control type="textbox">
+      <left>510</left>
+      <top>170</top>
+      <width>610</width>
+      <height>200</height>
+      <font>font12</font>
+      <textcolor>FFF0F4FC</textcolor>
+      <label>[B][COLOR FF00E5FF]PASO 1[/COLOR][/B] — Conecta tu móvil a la [B]misma red Wi-Fi[/B] que este Kodi.[CR][CR][B][COLOR FF00E5FF]PASO 2[/COLOR][/B] — Abre la app de [B]cámara o lector QR[/B] del móvil y apunta al código.[CR][CR][B][COLOR FF00E5FF]PASO 3[/COLOR][/B] — Ajusta tus cuentas y pulsa [B]Guardar Cambios[/B] las veces que quieras.[CR][CR][COLOR FF9AB3DB]Pulsa "Terminar y Cerrar TV" en tu móvil o el botón Cerrar cuando acabes.[/COLOR]</label>
+    </control>
+
+    <!-- Etiqueta de URL alternativa -->
+    <control type="label">
+      <left>510</left>
+      <top>385</top>
+      <width>610</width>
+      <height>20</height>
+      <font>font10</font>
+      <textcolor>FF9AB3DB</textcolor>
+      <label>O escribe directamente esta dirección en el navegador de tu móvil o PC:</label>
+    </control>
+
+    <!-- Botón con la URL en texto interactivo -->
+    <control type="button" id="101">
+      <left>510</left>
+      <top>410</top>
+      <width>610</width>
+      <height>45</height>
+      <font>font12</font>
+      <align>left</align>
+      <textoffsetx>15</textoffsetx>
+      <texturefocus>btn_focus.png</texturefocus>
+      <texturenofocus>btn_nofocus.png</texturenofocus>
+      <textcolor>FF00E5FF</textcolor>
+      <focusedcolor>FF000000</focusedcolor>
+      <label>$INFO[Window.Property(stremio4kodi.url)]</label>
+      <onup>100</onup>
+      <ondown>100</ondown>
+      <onleft>100</onleft>
+      <onright>100</onright>
+    </control>
+
+    <!-- Botón Cerrar / Cancelar -->
+    <control type="button" id="100">
+      <left>920</left>
+      <top>580</top>
+      <width>200</width>
+      <height>45</height>
+      <font>font12</font>
+      <align>center</align>
+      <texturefocus>btn_focus.png</texturefocus>
+      <texturenofocus>btn_nofocus.png</texturenofocus>
+      <textcolor>FFFFFFFF</textcolor>
+      <focusedcolor>FF000000</focusedcolor>
+      <label>Cerrar / Cancelar</label>
+      <onup>101</onup>
+      <ondown>101</ondown>
+      <onleft>101</onleft>
+      <onright>101</onright>
+    </control>
+  </controls>
+</window>

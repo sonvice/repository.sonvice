@@ -91,4 +91,59 @@ Al agregar la URL de GitHub Pages en el Gestor de Archivos de Kodi (`https://son
 
 ### 6.2. Reglas del Empaquetador (`generator.py`)
 * **Entradas de Directorio Explícitas:** El empaquetador genera entradas `ZipInfo` con barra final (`dir/`) para cada subcarpeta, asegurando que el unzipper de Kodi reconozca la estructura de directorios en disco.
-* **Exclusión de Archivos Innecesarios:** Se descartan de los paquetes finales las carpetas `.git`, `.github`, `.antigravitycli`, `__pycache__`, y archivos de desarrollo como `.gitignore`, `*.md` (`README.md`, `AGENTS.md`) y `.pdf`.
+* **Resolución Flexible de Addons:** Si `../<addon_id>` no existe, `generator.py` resuelve `./<addon_id>` dentro de `repository.sonvice`.
+* **Exclusión de Archivos Innecesarios:** Se descartan de los paquetes finales las carpetas `.git`, `.github`, `.antigravitycli`, `__pycache__`, `tests`, y archivos de desarrollo como `.gitignore`, `pyproject.toml`, `*.md` (`README.md`, `AGENTS.md`) y `.pdf`.
+* **Preservación de Terceros en `repo/addons.xml`:** `generator.py` conserva las entradas de addons distribuidos externamente (como `service.subtitles.opensubtitles-stremio`) cuando regenera el índice global.
+
+---
+
+## 7. Arquitectura Moderna de `plugin.video.stremio4kodi` (Fases 1–3 / v4.2.0–v4.3.0)
+
+### 7.1. Capa de Compatibilidad y Seguridad (Fase 1)
+* **Compatibilidad Kodi 19–22 (`resources/lib/compat.py`):**
+  * `AddonProxy` (`compat.ADDON`) recarga automáticamente los ajustes leyendo `mtime_ns`/`size` de `settings.xml`, garantizando sincronización inmediata entre WebSetup móvil, Ajustes de Kodi y el servicio en segundo plano.
+  * Unifica metadatos mediante `InfoTagVideo` (Kodi 20+) con fallback a `ListItem.setInfo` / propiedades legacy (Kodi 19), detección de habilitación de addons mediante `System.AddonIsEnabled(...)` y esperas seguras vía `wait_for_abort` (>0s).
+* **Saneamiento, Logs y Límites HTTP (`resources/lib/textutil.py` y clientes):**
+  * `clean_text` / `escape_label` eliminan emojis Unicode y neutralizan etiquetas BBCode o macros `$INFO[...]` anidadas en metadatos externos.
+  * `safe_url_for_log` y `sanitize_user_error` impiden filtrar tokens, API keys, rutas locales o stacktraces en notificaciones y logs.
+  * Verificación TLS estricta por defecto en clientes HTTP (eliminado `verify=False` y `curl -k`) y tope máximo de descarga de respuestas JSON/XML en `8 MiB` (`MAX_RESPONSE_BYTES`).
+* **Concurrencia Acotada (`resources/lib/fanout.py`):**
+  * Sustitución de `ThreadPoolExecutor` en entorno Kodi embebido por hilos daemon con `queue.Queue` acotada (`map_bounded`, `collect_bounded`), eliminando bloqueos de apagado de intérpretes Python en Kodi.
+* **Recuperación de Base de Datos y QR:**
+  * `CacheDB._recover_corrupt_db()` respalda SQLite corruptas en `.corrupt.<ts>` y reconstruye el esquema automáticamente.
+  * Los códigos QR temporales se generan con `tempfile.mkstemp` dentro de `compat.addon_profile_dir()` (nunca en la carpeta de instalación solo-lectura), y el servidor WebSetup bloquea tras `20` fallos de autenticación (`MAX_AUTH_FAILURES = 20`) usando comparación en tiempo constante (`hmac.compare_digest`).
+
+### 7.2. Desacoplamiento de `mediacore` y Router Modular (Fase 2)
+* **Núcleo Puro (`resources/lib/mediacore/`):** Cero importaciones `xbmc*` dentro de `mediacore`. La interacción UI (confirmación P2P, notificaciones) se inyecta mediante callbacks o DTOs (`PlaybackResult.fallback_notice`, `blocked_by_policy`), y `orchestrator.py` acepta inyección de dependencias para pruebas unitarias.
+* **Router Diferido (`resources/lib/router.py` y `resources/lib/routes/`):**
+  * `router.py` actúa como dispatcher ligero que importa los módulos de ruta bajo demanda y resuelve clientes de forma perezosa (`stremio`, `tmdb`, `trakt`, `resolver`, `cache`, `bitsearch`, `rt`).
+  * Módulos de ruta: `common.py`, `home.py`, `catalogs.py`, `streams.py`, `acestream.py`, `engines.py`, `trakt.py` y `addons.py`.
+
+### 7.3. Experiencia 10-Foot UX y Controles de Usuario (Fase 3 / v4.3.0)
+* **Menú Raíz Simplificado y Submenús Coherentes (`routes/home.py`):**
+  * Menú principal limpio de 6–7 entradas orientadas a mando TV (`Seguir viendo`, `Peliculas`, `Series`, `Buscar`, `TV en Directo / Deportes` condicional, `Mi Biblioteca y Listas` -> `library_menu`, `Herramientas y Ajustes` -> `tools_menu`), preservando compatibilidad total con todas las rutas y widgets existentes (`home_hub`, `widget_*`, `favorites`, `history`, etc.).
+* **Esperas Cancelables al Instante (`resources/lib/ui_async.py` y `service.py`):**
+  * `run_cancellable(...)` ejecuta consultas remotas (`streams`, `dht_search`, `trending`, `search_results`) en un hilo daemon sondeando `DialogProgress.iscanceled()` y `compat.wait_for_abort(0.1)` para cancelar con el botón *Atrás* sin congelar Kodi.
+  * `confirm_next_episode_countdown(...)` sustituye `xbmc.sleep(1000)` en `PlaybackMonitor._try_next_episode` por incrementos de `0.25s`.
+* **Gestor de Addons Stremio + Entrada QR LAN (`addon_manager.py`, `routes/addons.py`, `websetup/lan_input.py`):**
+  * Desde `Herramientas y Ajustes` o desde Ajustes (`Comet & Stremio`) permite añadir addons por teclado o enviando la URL desde el móvil vía QR efímero, activar/desactivar sin perder la URL (`disabled_stremio_addons`), reordenar prioridad, eliminar o restaurar valores por defecto, invalidando la caché `manifest*`.
+* **Historial de Búsquedas, Filtros Rápidos y Control de Elementum:**
+  * Tabla `search_history` en `CacheDB` (hasta 15 búsquedas recientes deduplicadas y botón de borrado) + ruta `search_qr`.
+  * En el selector de `streams`, filtros en vivo alternables sin recargar fuentes: `Solo Espanol` (basado en `RTN.parse(...)["language"]`) y `Solo Cache Debrid`.
+  * Ajuste opt-out `elementum_auto_config` (activado por defecto) en `Motores Torrent` para que usuarios avanzados eviten la reescritura del `settings.xml` de Elementum.
+
+---
+
+## 8. Verificación Automatizada y Empaquetado
+
+Las pruebas unitarias ejecutan sin Kodi instalado mediante stubs herméticos (`plugin.video.stremio4kodi/tests/kodistubs/`):
+
+```bash
+python3 -m compileall -q plugin.video.stremio4kodi
+python3 -m unittest discover -s plugin.video.stremio4kodi/tests -t plugin.video.stremio4kodi -v
+python3 generator.py
+```
+
+* Los tests nunca deben empaquetarse en el ZIP distribuido (`generator.py` excluye `tests/`, `pyproject.toml`, `.github/`, `*.md`).
+* `.github/workflows/ci.yml` valida compilación Python (`compileall`), reglas estrictas anti-emojis en XMLs/menús y la suite completa de tests en Python 3.9 y 3.12.
+
