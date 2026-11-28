@@ -226,6 +226,194 @@ def format_dht_stream_labels(streams, resolver):
     return labels
 
 
+def build_playback_listitem(title, playable_url, context, chosen_pos=None, saved_dur=0.0):
+    """Build a Kodi ListItem with full video metadata and artwork for Player OSD ('i')."""
+    ctx = dict(context or {})
+    clean_title = clean_text(ctx.get("title") or title or "Video")
+    media_type = ctx.get("media_type", "movie")
+    li = xbmcgui.ListItem(label=clean_title, path=playable_url)
+
+    info = {
+        "title": clean_title,
+        "mediatype": "movie" if media_type == "movie" else "episode",
+    }
+    if media_type == "series":
+        if ctx.get("series_title"):
+            info["tvshowtitle"] = clean_text(ctx["series_title"])
+        if ctx.get("season"):
+            try:
+                info["season"] = int(ctx["season"])
+            except (ValueError, TypeError):
+                pass
+        if ctx.get("episode"):
+            try:
+                info["episode"] = int(ctx["episode"])
+            except (ValueError, TypeError):
+                pass
+    elif ctx.get("original_title"):
+        info["originaltitle"] = clean_text(ctx["original_title"])
+
+    content_id = ctx.get("content_id") or ctx.get("imdb_id") or ""
+    if content_id:
+        info["imdbnumber"] = str(content_id).split(":")[0]
+    if ctx.get("plot"):
+        info["plot"] = clean_text(str(ctx["plot"]))
+        info["plotoutline"] = clean_text(str(ctx["plot"])[:240])
+    if ctx.get("year"):
+        try:
+            info["year"] = int(str(ctx["year"])[:4])
+        except (ValueError, TypeError):
+            pass
+    if ctx.get("rating"):
+        try:
+            info["rating"] = float(ctx["rating"])
+        except (ValueError, TypeError):
+            pass
+    if ctx.get("genres"):
+        info["genre"] = ctx["genres"]
+    if ctx.get("duration"):
+        try:
+            dur = int(ctx["duration"])
+            if dur > 0:
+                info["duration"] = dur
+        except (ValueError, TypeError):
+            pass
+    if ctx.get("director"):
+        info["director"] = ctx["director"]
+    if ctx.get("aired"):
+        info["aired"] = str(ctx["aired"])
+
+    compat.set_video_info(li, info)
+
+    art = {}
+    poster_url = ctx.get("poster", "")
+    fanart_url = ctx.get("fanart", "")
+    thumb_url = ctx.get("thumb", "") or poster_url
+    if poster_url:
+        art["poster"] = poster_url
+        art["icon"] = poster_url
+    if thumb_url:
+        art["thumb"] = thumb_url
+    if fanart_url:
+        art["fanart"] = fanart_url
+    if art:
+        li.setArt(art)
+
+    subs = ctx.get("subtitles") or []
+    if subs:
+        try:
+            li.setSubtitles(subs)
+        except Exception:
+            pass
+
+    if chosen_pos is not None:
+        compat.set_resume_point(li, chosen_pos if chosen_pos > 15 else 0.0, saved_dur)
+
+    return li
+
+
+def _enrich_playback_metadata(router, imdb_id, media_type, title, stream):
+    """Gather cached/API metadata (plot, year, rating, genres, poster, fanart) for Player OSD."""
+    season = router.params.get("season", "")
+    episode = router.params.get("episode", "")
+    series_imdb = router.params.get("series_imdb", "") or imdb_id
+    tmdb_id = router.params.get("tmdb_id", "")
+
+    show_title = ""
+    if media_type == "series":
+        show_title = router.params.get("series_title") or re.sub(r"\s+S\d+E\d+.*$", "", title or "", flags=re.I).strip()
+
+    poster_url = stream.get("_poster", "") or router.params.get("poster", "")
+    fanart_url = stream.get("_fanart", "") or router.params.get("fanart", "")
+    plot = router.params.get("plot", "")
+    year = router.params.get("year", "")
+    rating = router.params.get("rating", "")
+    genres = router.params.get("genres", "")
+    duration = router.params.get("duration", 0)
+    original_title = router.params.get("original_title", "")
+    director = ""
+    aired = ""
+    thumb_url = ""
+
+    clean_tt = imdb_id.split(":")[0] if imdb_id and str(imdb_id).startswith("tt") else ""
+    try:
+        tmdb_media = "movie" if media_type == "movie" else "tv"
+        if not tmdb_id and clean_tt and Config.tmdb_enabled():
+            found_id, _ = router.tmdb.find_by_imdb_id(clean_tt)
+            if found_id:
+                tmdb_id = found_id
+
+        if tmdb_id and Config.tmdb_enabled():
+            details = router.tmdb.get_details(tmdb_media, tmdb_id)
+            if details:
+                det_item, raw_det = details
+                poster_url = poster_url or det_item.get("poster", "")
+                fanart_url = fanart_url or det_item.get("fanart", "")
+                plot = plot or det_item.get("description", "")
+                year = year or det_item.get("year", "")
+                rating = rating or det_item.get("imdbRating", "")
+                genres = genres or det_item.get("genres", [])
+                duration = duration or det_item.get("duration", 0)
+                original_title = original_title or det_item.get("original_title", "")
+                if media_type == "series" and not show_title:
+                    show_title = det_item.get("title", "")
+                if media_type == "series" and season and episode:
+                    try:
+                        ep_list, _ = router.tmdb.get_tv_episodes(tmdb_id, int(season))
+                        ep_match = next((e for e in ep_list if str(e.get("episode")) == str(episode)), None)
+                        if ep_match:
+                            if ep_match.get("overview"):
+                                plot = ep_match["overview"]
+                            if ep_match.get("thumbnail"):
+                                thumb_url = ep_match["thumbnail"]
+                            if ep_match.get("air_date"):
+                                aired = ep_match["air_date"]
+                    except Exception:
+                        pass
+                _ = raw_det
+    except Exception as e:
+        log(f"TMDB playback metadata enrich notice: {e}", level="debug")
+
+    if (not plot or not poster_url or not fanart_url) and clean_tt:
+        try:
+            stremio_type = "movie" if media_type == "movie" else "series"
+            meta = router.stremio.get_meta(stremio_type, clean_tt)
+            if isinstance(meta, dict):
+                poster_url = poster_url or meta.get("poster", "")
+                fanart_url = fanart_url or meta.get("background", "")
+                plot = plot or meta.get("description", "")
+                year = year or str(meta.get("releaseInfo", "") or "")[:4]
+                rating = rating or meta.get("imdbRating", "")
+                genres = genres or meta.get("genres") or meta.get("genre") or []
+                director = meta.get("director") or ""
+                if not original_title:
+                    original_title = meta.get("name", "")
+        except Exception as e:
+            log(f"Stremio meta playback enrich notice: {e}", level="debug")
+
+    return {
+        "content_id": imdb_id,
+        "media_type": media_type,
+        "title": title,
+        "original_title": original_title,
+        "series_title": show_title,
+        "poster": poster_url,
+        "thumb": thumb_url or poster_url,
+        "fanart": fanart_url,
+        "plot": plot,
+        "year": year,
+        "rating": rating,
+        "genres": genres,
+        "duration": duration,
+        "director": director,
+        "aired": aired,
+        "imdb_id": series_imdb,
+        "tmdb_id": tmdb_id,
+        "season": season,
+        "episode": episode,
+    }
+
+
 def launch_stream(router, stream, imdb_id, media_type, title):
     chosen_pos = None
     saved_dur = 0.0
@@ -258,7 +446,11 @@ def launch_stream(router, stream, imdb_id, media_type, title):
         router.cache.set("_chosen_resume_pos", chosen_pos, ttl=300)
         router.cache.set("_chosen_resume_id", imdb_id, ttl=300)
 
-    router.cache.set("_is_launching_playback", True, ttl=60)
+    try:
+        router.cache.delete("_playback_finished_naturally")
+    except Exception:
+        pass
+    router.cache.set("_is_launching_playback", True, ttl=300)
     try:
         playable_url = router.resolver.resolve(stream)
         if not playable_url:
@@ -268,30 +460,23 @@ def launch_stream(router, stream, imdb_id, media_type, title):
             router.cache.delete("_chosen_resume_id")
             return
 
+        context = _enrich_playback_metadata(router, imdb_id, media_type, title, stream)
+        season = context.get("season", "")
+        episode = context.get("episode", "")
+        show_title = context.get("series_title", "")
+
         try:
             base_imdb = imdb_id.split(":")[0] if ":" in imdb_id else imdb_id
-            router.cache.add_history(base_imdb, media_type, title, stream.get("_poster", ""))
+            router.cache.add_history(base_imdb, media_type, title, context.get("poster", ""))
         except Exception:
             pass
 
-        season = router.params.get("season", "")
-        episode = router.params.get("episode", "")
-        series_imdb = router.params.get("series_imdb", "") or imdb_id
+        sub_list = []
+        local_custom_sub = router.cache.get(f"selected_sub_{imdb_id}")
+        if local_custom_sub and os.path.exists(local_custom_sub):
+            sub_list.append(local_custom_sub)
+        context["subtitles"] = sub_list
 
-        show_title = ""
-        if media_type == "series":
-            show_title = router.params.get("series_title") or re.sub(r"\s+S\d+E\d+.*$", "", title, flags=re.I).strip()
-
-        context = {
-            "content_id": imdb_id,
-            "media_type": media_type,
-            "title": title,
-            "series_title": show_title,
-            "poster": stream.get("_poster", "") or router.params.get("poster", ""),
-            "imdb_id": series_imdb,
-            "season": season,
-            "episode": episode,
-        }
         router.cache.set("_playback_context", context, ttl=7200)
         router.cache.set("_last_played_url", playable_url, ttl=7200)
 
@@ -316,54 +501,13 @@ def launch_stream(router, stream, imdb_id, media_type, title):
             except Exception:
                 pass
 
-        sub_list = []
-        local_custom_sub = router.cache.get(f"selected_sub_{imdb_id}")
-        if local_custom_sub and os.path.exists(local_custom_sub):
-            sub_list.append(local_custom_sub)
-
-        li = xbmcgui.ListItem(label=clean_text(title), path=playable_url)
-        info = {
-            "title": clean_text(title),
-            "mediatype": "movie" if media_type == "movie" else "episode",
-        }
-        if media_type == "series":
-            if show_title:
-                info["tvshowtitle"] = clean_text(show_title)
-            if season:
-                try:
-                    info["season"] = int(season)
-                except (ValueError, TypeError):
-                    pass
-            if episode:
-                try:
-                    info["episode"] = int(episode)
-                except (ValueError, TypeError):
-                    pass
-        elif router.params.get("original_title"):
-            info["originaltitle"] = clean_text(router.params.get("original_title"))
-
-        if imdb_id:
-            info["imdbnumber"] = imdb_id.split(":")[0]
-
-        compat.set_video_info(li, info)
-
-        art = {}
-        poster_url = stream.get("_poster") or router.params.get("poster", "")
-        if poster_url:
-            art["poster"] = poster_url
-            art["thumb"] = poster_url
-            art["icon"] = poster_url
-        if art:
-            li.setArt(art)
-
-        if sub_list:
-            try:
-                li.setSubtitles(sub_list)
-            except Exception:
-                pass
-
-        if chosen_pos is not None:
-            compat.set_resume_point(li, chosen_pos if chosen_pos > 15 else 0.0, saved_dur)
+        li = build_playback_listitem(
+            title=title,
+            playable_url=playable_url,
+            context=context,
+            chosen_pos=chosen_pos,
+            saved_dur=saved_dur,
+        )
 
         try:
             window = xbmcgui.Window(10000)
@@ -373,6 +517,7 @@ def launch_stream(router, stream, imdb_id, media_type, title):
             window.setProperty("stremio4kodi.current_season", str(season or ""))
             window.setProperty("stremio4kodi.current_episode", str(episode or ""))
             window.setProperty("stremio4kodi.current_title", title or "")
+            window.setProperty("stremio4kodi.current_poster", context.get("poster", ""))
         except Exception:
             pass
 

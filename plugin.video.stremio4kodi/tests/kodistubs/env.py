@@ -122,6 +122,8 @@ class Env:
         self.end_directory_calls = []
         self.resolved_urls = []
         self.played_urls = []
+        self.updated_info_tags = []
+        self.playing_video = False
         self.builtins = []
         self.wait_calls = []
         self.progress_events = []
@@ -168,7 +170,16 @@ def _make_modules(env):
             env.played_urls.append((item, listitem))
 
         def isPlaying(self):
-            return False
+            return env.playing_video
+
+        def isPlayingVideo(self):
+            return env.playing_video
+
+        def getPlayingFile(self):
+            return env.played_urls[-1][0] if env.played_urls else ""
+
+        def updateInfoTag(self, listitem):
+            env.updated_info_tags.append(listitem)
 
     xbmc.log = log
     xbmc.sleep = sleep

@@ -4,7 +4,8 @@ Sources Manager - Orchestrates multi-source scraping in parallel.
 Queries Stremio addons, Torznab (Jackett/Prowlarr), and DHT simultaneously
 using bounded daemon fan-out (never blocks Kodi shutdown).
 """
-from typing import List
+import threading
+from typing import Callable, List, Optional
 
 from resources.lib.fanout import map_bounded
 from resources.lib.logger import log
@@ -32,14 +33,37 @@ class SourcesManager:
             self.live,
         ]
 
-    def search_all(self, item: MediaItem) -> List[StreamRelease]:
+    def search_all(
+        self,
+        item: MediaItem,
+        on_progress: Optional[Callable[[int, str], None]] = None,
+    ) -> List[StreamRelease]:
         """
-        Executes parallel search across all enabled sources.
+        Executes parallel search across all applicable enabled sources.
         Aggregates results into a single list of StreamRelease objects.
         """
-        enabled = [s for s in self._sources if s.is_enabled()]
+        is_vod = getattr(item, "media_type", "") in ("movie", "series", "episode", "tv", "tvshow")
+        enabled = [
+            s for s in self._sources
+            if s.is_enabled() and not (is_vod and s is self.live)
+        ]
         if not enabled:
             return []
+
+        total = len(enabled)
+        progress_lock = threading.Lock()
+        done_count = [0]
+
+        def _report(src_name: str):
+            if on_progress is None:
+                return
+            with progress_lock:
+                done_count[0] += 1
+                pct = 15 + int(70 * (done_count[0] / float(total)))
+                try:
+                    on_progress(pct, f"Fuentes: {src_name} ({done_count[0]}/{total})")
+                except Exception:
+                    pass
 
         def _run_source(src: BaseSource) -> List[StreamRelease]:
             try:
@@ -50,6 +74,8 @@ class SourcesManager:
             except Exception as e:
                 log(f"Source {src.name} search error: {e}", level="warning")
                 return []
+            finally:
+                _report(src.name)
 
         batches = map_bounded(_run_source, enabled, max_workers=min(len(enabled), 6))
         all_releases: List[StreamRelease] = []

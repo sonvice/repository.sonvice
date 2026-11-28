@@ -182,6 +182,9 @@ class SetupRequestHandler(BaseHTTPRequestHandler):
 
                 # Idioma & Preferencias
                 "language": _get_setting("language", "es"),
+                "priority_lang_1": _get_setting("priority_lang_1", "es"),
+                "priority_lang_2": _get_setting("priority_lang_2", "none"),
+                "priority_lang_3": _get_setting("priority_lang_3", "none"),
                 "spanish_boost": _get_setting("spanish_boost", "true") == "true",
                 "spanish_filter_mode": _get_setting("spanish_filter_mode", "boost"),
                 "spanish_variant": _get_setting("spanish_variant", "all"),

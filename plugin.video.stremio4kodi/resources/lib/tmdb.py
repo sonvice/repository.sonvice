@@ -153,6 +153,11 @@ class TMDBClient:
         rating = f"{vote_avg:.1f}" if vote_avg else ""
 
         imdb_id = raw.get("imdb_id") or raw.get("external_ids", {}).get("imdb_id", "")
+        genres = [g.get("name") for g in (raw.get("genres") or []) if isinstance(g, dict) and g.get("name")]
+        runtime_min = raw.get("runtime")
+        if not runtime_min and isinstance(raw.get("episode_run_time"), list) and raw.get("episode_run_time"):
+            runtime_min = raw.get("episode_run_time")[0]
+        duration_sec = int(runtime_min) * 60 if str(runtime_min or "").isdigit() and int(runtime_min) > 0 else 0
 
         return {
             "tmdb_id": str(tmdb_id),
@@ -167,6 +172,9 @@ class TMDBClient:
             "background": backdrop,
             "description": raw.get("overview", ""),
             "imdbRating": rating,
+            "genres": genres,
+            "duration": duration_sec,
+            "tagline": raw.get("tagline", ""),
             "type": media_type
         }
 

@@ -5,6 +5,7 @@ Queries Bitsearch, Apibay (The Pirate Bay) and SolidTorrents in parallel.
 Supports category filtering: movies, series, and music.
 """
 import json
+import time
 import urllib.parse
 
 from resources.lib.fanout import collect_bounded
@@ -207,24 +208,32 @@ class BitsearchClient:
             "_addon": source
         }
 
-    def _get_json(self, url):
+    def _get_json(self, url, timeout=5.0):
+        start = time.monotonic()
+        deadline = start + max(2.0, float(timeout))
         try:
             import requests
-            resp = requests.get(url, headers={"User-Agent": "plugin.video.stremio4kodi"}, timeout=8)
+            resp = requests.get(url, headers={"User-Agent": "plugin.video.stremio4kodi"}, timeout=timeout)
             resp.raise_for_status()
             return resp.json()
         except Exception as e:
             log(f"HTTP GET requests error [{safe_url_for_log(url)}]: {type(e).__name__}", level="debug")
 
+        rem = deadline - time.monotonic()
+        if rem < 1.5:
+            return None
+
         try:
             import subprocess
+            max_t = max(2, int(round(rem)))
             result = subprocess.run(
                 [
-                    "curl", "-sL", "--connect-timeout", "8",
+                    "curl", "-sL", "--connect-timeout", str(min(3, max_t)),
+                    "--max-time", str(max_t),
                     "-H", "User-Agent: plugin.video.stremio4kodi",
                     url,
                 ],
-                capture_output=True, text=True, timeout=12,
+                capture_output=True, text=True, timeout=max_t + 1,
             )
             if result.stdout:
                 return json.loads(result.stdout)

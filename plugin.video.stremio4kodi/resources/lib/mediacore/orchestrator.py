@@ -54,11 +54,15 @@ class MediaCore:
         """Fetches metadata for a movie or TV show."""
         return self.metadata.get_item(media_type, item_id)
 
-    def get_streams(self, item: MediaItem) -> List[StreamRelease]:
+    def get_streams(
+        self,
+        item: MediaItem,
+        on_progress: Optional[Callable[[int, str], None]] = None,
+    ) -> List[StreamRelease]:
         """
         Orchestrates stream discovery and ranking for a media item:
         1. Checks local cache.
-        2. Queries all enabled sources in parallel.
+        2. Queries all applicable enabled sources in parallel.
         3. Normalizes, deduplicates, and ranks streams according to user preferences.
         4. Caches and returns final list.
         """
@@ -69,16 +73,29 @@ class MediaCore:
                 log(f"MediaCore returning {len(cached)} cached streams for '{item.title}'", level="info")
                 return [StreamRelease(**s) for s in cached]
 
+        if on_progress is not None:
+            try:
+                on_progress(12, "Consultando proveedores de fuentes...")
+            except Exception:
+                pass
+
         log(f"MediaCore fetching streams for: {item}", level="info")
-        raw_releases = self.sources.search_all(item)
+        raw_releases = self.sources.search_all(item, on_progress=on_progress)
         if not raw_releases:
             log(f"MediaCore found 0 releases across all sources for '{item.title}'", level="warning")
             return []
 
+        if on_progress is not None:
+            try:
+                on_progress(90, "Ordenando por idioma, calidad y semillas...")
+            except Exception:
+                pass
+
         ranked = self.scoring.process_and_rank(raw_releases)
 
         if Config.cache_enabled() and ranked:
-            self.cache.set(cache_key, [r.to_dict() for r in ranked], ttl=1800)
+            stream_ttl = max(3600, Config.cache_ttl_seconds())
+            self.cache.set(cache_key, [r.to_dict() for r in ranked], ttl=stream_ttl)
 
         log(f"MediaCore returning {len(ranked)} ranked streams for '{item.title}'", level="info")
         return ranked

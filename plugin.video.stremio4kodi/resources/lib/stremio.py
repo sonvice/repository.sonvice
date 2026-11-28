@@ -5,6 +5,7 @@ v3.2: Fixed streaming platform duplication (group movie+series catalogs).
       Removed livetv methods (replaced by AceStream module).
 """
 import re
+import time
 from urllib.parse import quote
 
 from resources.lib.cache import CacheDB
@@ -40,14 +41,26 @@ class StremioClient:
         return addon_url
 
     def _get(self, url, timeout=None):
-        timeout = timeout or Config.stremio_timeout()
-        data = self._get_urllib(url, timeout)
+        total_timeout = max(1.0, float(timeout or Config.stremio_timeout()))
+        deadline = time.monotonic() + total_timeout
+
+        data = self._get_urllib(url, total_timeout)
         if data is not None:
             return data
-        data = self._get_requests(url, timeout)
+
+        rem = deadline - time.monotonic()
+        if rem < 1.5:
+            return None
+
+        data = self._get_requests(url, rem)
         if data is not None:
             return data
-        data = self._get_curl(url, timeout)
+
+        rem = deadline - time.monotonic()
+        if rem < 1.5:
+            return None
+
+        data = self._get_curl(url, rem)
         if data is not None:
             return data
         return None
@@ -93,7 +106,7 @@ class StremioClient:
                     "User-Agent": USER_AGENT,
                     "Accept": "application/json",
                 },
-                timeout=(timeout, timeout + 5),
+                timeout=(min(4.0, timeout), timeout),
                 stream=True,
             ) as resp:
                 resp.raise_for_status()
@@ -118,17 +131,18 @@ class StremioClient:
         import json as jsonlib
         try:
             import subprocess
+            max_t = max(2, int(round(timeout)))
             result = subprocess.run(
                 [
-                    "curl", "-sL", "--connect-timeout", str(timeout),
-                    "--max-time", str(timeout + 5),
+                    "curl", "-sL", "--connect-timeout", str(min(4, max_t)),
+                    "--max-time", str(max_t),
                     "-H", f"User-Agent: {USER_AGENT}",
                     "-H", "Accept: application/json",
                     url,
                 ],
                 capture_output=True,
                 text=True,
-                timeout=timeout + 10,
+                timeout=max_t + 1,
             )
             text = (result.stdout or "").strip()
             if not text or len(text) > MAX_RESPONSE_BYTES or text[0] not in ("{", "["):

@@ -40,6 +40,7 @@ class PlaybackMonitor(xbmc.Player):
         self._playing = True
         try:
             self.cache.delete("_is_launching_playback")
+            self.cache.delete("_playback_finished_naturally")
         except Exception:
             pass
         self._subs_searched = False
@@ -51,6 +52,7 @@ class PlaybackMonitor(xbmc.Player):
         self._last_dur = 0.0
         log("Playback started", level="info")
         self._scrobble("start", 0.0)
+        self._apply_player_metadata()
 
         # Enforce user resume choice (handles Kodi internal bookmark conflicts)
         chosen_pos = self.cache.get("_chosen_resume_pos")
@@ -87,6 +89,31 @@ class PlaybackMonitor(xbmc.Player):
                     log(f"Position enforcement notice: {e}", level="debug")
 
             threading.Thread(target=_enforce_position, args=(float(chosen_pos),), daemon=True).start()
+
+    def _apply_player_metadata(self):
+        """Re-apply rich InfoTagVideo + art on active playback (needed when Elementum/PlayMedia strips it)."""
+        try:
+            context = self.cache.get("_playback_context")
+            if not context:
+                return
+            updater = getattr(self, "updateInfoTag", None)
+            if not callable(updater):
+                return
+            from resources.lib.routes.common import build_playback_listitem
+            playing_file = ""
+            try:
+                playing_file = self.getPlayingFile()
+            except Exception:
+                pass
+            li = build_playback_listitem(
+                title=context.get("title", ""),
+                playable_url=playing_file or self.cache.get("_last_played_url") or "",
+                context=context,
+            )
+            if self.isPlayingVideo():
+                updater(li)
+        except Exception as e:
+            log(f"Player metadata refresh notice: {e}", level="debug")
 
     def _stop_engine_torrents(self):
         """Stop background torrent downloads when user stops playback."""
@@ -180,6 +207,12 @@ class PlaybackMonitor(xbmc.Player):
             ratio = self._last_pos / self._last_dur
 
         if ratio >= 0.92:
+            try:
+                ctx = self.cache.get("_playback_context") or {}
+                finished_id = ctx.get("content_id") or ctx.get("imdb_id") or "__completed__"
+                self.cache.set("_playback_finished_naturally", finished_id, ttl=120)
+            except Exception:
+                pass
             self._mark_completed()
             self._scrobble("stop", 100.0)
             self._stop_engine_torrents()
@@ -439,6 +472,10 @@ class PlaybackMonitor(xbmc.Player):
                 return
 
             content_id = context.get("content_id", "")
+            finished_id = self.cache.get("_playback_finished_naturally")
+            if finished_id and finished_id in (content_id, "__completed__"):
+                log("Skipping stream reopen after natural playback completion", level="info")
+                return
             title = context.get("title", "")
             series_imdb = context.get("imdb_id", "")
             season = context.get("season", "")

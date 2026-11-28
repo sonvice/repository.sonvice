@@ -50,7 +50,9 @@ class LiveAceStreamSource(BaseSource):
         return releases
 
     def search(self, item: MediaItem) -> List[StreamRelease]:
-        """Searches live channels matching the item title."""
+        """Searches live channels only for live/channel requests, skipping VOD movies & series."""
         if not self.is_enabled():
+            return []
+        if getattr(item, "media_type", "") in ("movie", "series", "episode", "tv", "tvshow"):
             return []
         return self.search_query(item.title)

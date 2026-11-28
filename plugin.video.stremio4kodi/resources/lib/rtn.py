@@ -86,6 +86,26 @@ class RTN:
         re.I
     )
 
+    # ── Additional Major Torrent/Stremio Languages ─────────
+    EXTRA_LANG_PATTERNS = (
+        ("en", re.compile(r"\b(?:ENG|ENGLISH|INGLES)\b|[\[\(]EN[\]\)]|\bAUDIO[\s._-]*EN\b|\bEN[\s._-]*(?:AC3|DTS|AAC|EAC3|5\.1|7\.1)\b", re.I), "EN"),
+        ("fr", re.compile(r"\b(?:FRA|FRE|FRENCH|TRUEFRENCH|FRANCES|FRANCAIS|VFF|VFQ|VFI|VOSTFR)\b|[\[\(]FR[\]\)]", re.I), "FR"),
+        ("pt", re.compile(r"\b(?:POR|PORTUGUESE|PORTUGUES|PT[\s._-]?BR|PT[\s._-]?PT|DUBLADO|LEGENDADO)\b|[\[\(]PT[\]\)]", re.I), "PT"),
+        ("de", re.compile(r"\b(?:GER|GERMAN|DEUTSCH|ALEMAN)\b|[\[\(]DE[\]\)]", re.I), "DE"),
+        ("it", re.compile(r"\b(?:ITA|ITALIAN|ITALIANO)\b|[\[\(]IT[\]\)]", re.I), "IT"),
+        ("hi", re.compile(r"\b(?:HIN|HINDI)\b|[\[\(]HI[\]\)]", re.I), "HI"),
+        ("zh", re.compile(r"\b(?:CHI|ZHO|CHINESE|MANDARIN|CANTONESE|CHINO|CHS|CHT)\b|[\[\(](?:ZH|CN|CHS|CHT)[\]\)]", re.I), "ZH"),
+    )
+    EXTRA_LANG_FLAGS = (
+        ("en", ("\U0001f1fa\U0001f1f8", "\U0001f1ec\U0001f1e7")),
+        ("fr", ("\U0001f1eb\U0001f1f7",)),
+        ("pt", ("\U0001f1f5\U0001f1f9", "\U0001f1e7\U0001f1f7")),
+        ("de", ("\U0001f1e9\U0001f1ea",)),
+        ("it", ("\U0001f1ee\U0001f1f9",)),
+        ("hi", ("\U0001f1ee\U0001f1f3",)),
+        ("zh", ("\U0001f1e8\U0001f1f3", "\U0001f1f9\U0001f1fc", "\U0001f1ed\U0001f1f0")),
+    )
+
     @classmethod
     def normalize_stream(cls, s):
         """
@@ -252,6 +272,22 @@ class RTN:
         elif has_esp:
             lang = "CAST"
 
+        detected_langs = []
+        if has_cast or has_lat or has_dual or has_esp or has_vose:
+            detected_langs.append("es")
+        if re.search(r"\b(?:LATINO|CASTELLANO)[\s._-]*(?:INGLES|ENG)\b|\b(?:ESP|SPA)[\s._-]+ENG\b", raw_text, re.I):
+            detected_langs.append("en")
+        for iso_code, pat, _tag in cls.EXTRA_LANG_PATTERNS:
+            if pat.search(raw_text) and iso_code not in detected_langs:
+                detected_langs.append(iso_code)
+        for iso_code, flags in cls.EXTRA_LANG_FLAGS:
+            if any(f in raw_text for f in flags) and iso_code not in detected_langs:
+                detected_langs.append(iso_code)
+
+        if lang == "VO" and detected_langs:
+            lang_tag_map = {iso: tag for iso, _p, tag in cls.EXTRA_LANG_PATTERNS}
+            lang = lang_tag_map.get(detected_langs[0], "VO")
+
         # 7. Seeds, Size & Flags
         seeds = s.get("seeds")
         if seeds is None:
@@ -303,6 +339,7 @@ class RTN:
             "codec": codec,
             "audio": f"{audio_codec} {channels}".strip(),
             "language": lang,
+            "detected_langs": detected_langs,
             "seeds": seeds,
             "size": size,
             "is_rd": is_rd,
@@ -331,6 +368,20 @@ class RTN:
             parts.append("[COLOR mediumpurple][B]Multi Audio[/B][/COLOR]")
         elif lang == "VOSE":
             parts.append("[COLOR lightgreen][B]VOSE[/B][/COLOR]")
+        elif lang == "EN":
+            parts.append("[COLOR lightsteelblue][B]EN[/B][/COLOR]")
+        elif lang == "FR":
+            parts.append("[COLOR cornflowerblue][B]FR[/B][/COLOR]")
+        elif lang == "PT":
+            parts.append("[COLOR mediumseagreen][B]PT[/B][/COLOR]")
+        elif lang == "DE":
+            parts.append("[COLOR tan][B]DE[/B][/COLOR]")
+        elif lang == "IT":
+            parts.append("[COLOR palegreen][B]IT[/B][/COLOR]")
+        elif lang == "HI":
+            parts.append("[COLOR sandybrown][B]HI[/B][/COLOR]")
+        elif lang == "ZH":
+            parts.append("[COLOR salmon][B]ZH[/B][/COLOR]")
         else:
             parts.append("[COLOR white][V.O.][/COLOR]")
 

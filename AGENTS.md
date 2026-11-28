@@ -119,12 +119,19 @@ Al agregar la URL de GitHub Pages en el Gestor de Archivos de Kodi (`https://son
   * `router.py` actúa como dispatcher ligero que importa los módulos de ruta bajo demanda y resuelve clientes de forma perezosa (`stremio`, `tmdb`, `trakt`, `resolver`, `cache`, `bitsearch`, `rt`).
   * Módulos de ruta: `common.py`, `home.py`, `catalogs.py`, `streams.py`, `acestream.py`, `engines.py`, `trakt.py` y `addons.py`.
 
-### 7.3. Experiencia 10-Foot UX y Controles de Usuario (Fase 3 / v4.3.0)
+### 7.3. Experiencia 10-Foot UX y Controles de Usuario (Fase 3 / v4.3.0–v4.3.2)
 * **Menú Raíz Simplificado y Submenús Coherentes (`routes/home.py`):**
   * Menú principal limpio de 6–7 entradas orientadas a mando TV (`Seguir viendo`, `Peliculas`, `Series`, `Buscar`, `TV en Directo / Deportes` condicional, `Mi Biblioteca y Listas` -> `library_menu`, `Herramientas y Ajustes` -> `tools_menu`), preservando compatibilidad total con todas las rutas y widgets existentes (`home_hub`, `widget_*`, `favorites`, `history`, etc.).
-* **Esperas Cancelables al Instante (`resources/lib/ui_async.py` y `service.py`):**
-  * `run_cancellable(...)` ejecuta consultas remotas (`streams`, `dht_search`, `trending`, `search_results`) en un hilo daemon sondeando `DialogProgress.iscanceled()` y `compat.wait_for_abort(0.1)` para cancelar con el botón *Atrás* sin congelar Kodi.
+* **Esperas Cancelables, Barra Monótona y Rendimiento de Búsqueda (`resources/lib/ui_async.py`, `stremio.py`, `dht_search.py`, `mediacore/`, `service.py`):**
+  * `run_cancellable(...)` ejecuta consultas remotas (`streams`, `dht_search`, `trending`, `search_results`) en un hilo daemon sondeando `DialogProgress.iscanceled()` y `done.wait(0.1)` para cancelar con el botón *Atrás*, usando `ProgressReporter` y una curva asintótica estrictamente monótona que nunca reinicia ni retrocede la barra hasta llegar al 100% real.
+  * `StremioClient._get()` y `BitsearchClient._get_json()` aplican presupuesto compartido de timeout (`deadline`) evitando cascadas 3× entre `urllib`/`requests`/`curl`; `SourcesManager` omite `LiveAceStreamSource` en contenido VOD (`movie`/`series`/`episode`) y reporta progreso por fuente.
+  * `routes/streams.py` cierra el directorio virtual con `end_directory(..., succeeded=False)` (y TTL mínimo de caché de 1h–6h) y `PlaybackMonitor` registra `_playback_finished_naturally` al completar (`>= 92%`) para impedir que Kodi vuelva a lanzar la búsqueda al terminar la reproducción.
   * `confirm_next_episode_countdown(...)` sustituye `xbmc.sleep(1000)` en `PlaybackMonitor._try_next_episode` por incrementos de `0.25s`.
+* **Priorización Multi-Idioma en Streams sin Ocultar Otras Fuentes (`settings.xml`, `config.py`, `rtn.py`, `ranker.py`, `websetup/`):**
+  * Ajustes `priority_lang_1`, `priority_lang_2` y `priority_lang_3` (también editables desde el QR móvil) para priorizar entre **Español (`es`), Inglés (`en`), Francés (`fr`), Portugués (`pt`), Alemán (`de`), Italiano (`it`), Hindi (`hi`) y Chino (`zh`)**.
+  * `RTN.parse()` detecta etiquetas y códigos de esos idiomas y `ScoringEngine.process_and_rank()` los coloca primero en su orden de prioridad (sin eliminar los demás idiomas salvo en modo `only`).
+* **Metadatos y Miniatura Completos en el Reproductor Kodi OSD ("i") (`tmdb.py`, `routes/common.py`, `service.py`):**
+  * `_enrich_playback_metadata()` y `build_playback_listitem()` propagan título, sinopsis, año, puntuación, géneros, duración, póster, miniatura (`thumb`) y fanart tanto al `ListItem` de reproducción como a `_playback_context`, y `PlaybackMonitor._apply_player_metadata()` reinyecta `updateInfoTag` al iniciar la reproducción.
 * **Gestor de Addons Stremio + Entrada QR LAN (`addon_manager.py`, `routes/addons.py`, `websetup/lan_input.py`):**
   * Desde `Herramientas y Ajustes` o desde Ajustes (`Comet & Stremio`) permite añadir addons por teclado o enviando la URL desde el móvil vía QR efímero, activar/desactivar sin perder la URL (`disabled_stremio_addons`), reordenar prioridad, eliminar o restaurar valores por defecto, invalidando la caché `manifest*`.
 * **Historial de Búsquedas, Filtros Rápidos y Control de Elementum:**

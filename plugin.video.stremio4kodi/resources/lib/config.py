@@ -244,7 +244,9 @@ class Config(metaclass=_LazyPathMeta):
     def trakt_sync_watched():
         return compat.setting_bool("trakt_sync_watched", True)
 
-    # ── Spanish preference ───────────────────────────────
+    # ── Stream Languages & Preferences ─────────────────────
+    SUPPORTED_PRIORITY_LANGS = ("es", "en", "fr", "pt", "de", "it", "hi", "zh")
+
     @staticmethod
     def spanish_boost():
         return compat.setting_bool("spanish_boost", True)
@@ -256,6 +258,34 @@ class Config(metaclass=_LazyPathMeta):
     @staticmethod
     def spanish_variant():
         return compat.setting_str("spanish_variant", "all")
+
+    @staticmethod
+    def priority_lang_1():
+        return compat.setting_str("priority_lang_1", "es").strip().lower()
+
+    @staticmethod
+    def priority_lang_2():
+        return compat.setting_str("priority_lang_2", "none").strip().lower()
+
+    @staticmethod
+    def priority_lang_3():
+        return compat.setting_str("priority_lang_3", "none").strip().lower()
+
+    @staticmethod
+    def priority_languages():
+        """Ordered ISO language codes to prioritize in stream results without hiding others."""
+        if Config.spanish_filter_mode() == "off":
+            return []
+        langs = []
+        primary = Config.priority_lang_1()
+        for slot, code in enumerate((primary, Config.priority_lang_2(), Config.priority_lang_3())):
+            if not code or code == "none":
+                continue
+            if slot == 0 and code == "es" and not Config.spanish_boost():
+                continue
+            if code in Config.SUPPORTED_PRIORITY_LANGS and code not in langs:
+                langs.append(code)
+        return langs
 
     # ── Subtitles ──────────────────────────────────────────
     @staticmethod

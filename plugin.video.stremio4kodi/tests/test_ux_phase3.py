@@ -188,6 +188,209 @@ class TestPhase3UX(unittest.TestCase):
             self.assertTrue(any("action=search_results" in cmd and "Matrix" in cmd for cmd in ctx.env.builtins))
             r.cache.close()
 
+    def test_run_cancellable_progress_is_strictly_monotonic(self):
+        with install_kodi_stubs(reload=("resources.lib.compat", "resources.lib.ui_async")) as ctx:
+            rep = ctx.ui_async.ProgressReporter(5, "Inicio")
+
+            def _work():
+                time.sleep(0.12)
+                rep.set(45, "Mitad")
+                time.sleep(0.12)
+                rep.set(20, "Nunca debe bajar")
+                time.sleep(0.12)
+                rep.set(85, "Casi listo")
+                time.sleep(0.12)
+                return "done"
+
+            res = ctx.ui_async.run_cancellable(
+                _work,
+                heading="Buscando fuentes",
+                message="Consultando",
+                poll_interval=0.05,
+                reporter=rep,
+            )
+            self.assertEqual(res, "done")
+            updates = [ev[1] for ev in ctx.env.progress_events if ev[0] == "update"]
+            self.assertTrue(len(updates) >= 3)
+            self.assertEqual(updates[-1], 100)
+            for a, b in zip(updates, updates[1:]):
+                self.assertLessEqual(a, b, f"Progress went backwards: {updates}")
+
+    def test_stremio_get_respects_total_timeout_budget(self):
+        with install_kodi_stubs(reload=("resources.lib.compat", "resources.lib.config", "resources.lib.cache", "resources.lib.stremio")) as ctx:
+            client = ctx.stremio.StremioClient()
+            called = []
+
+            def _slow_urllib(url, timeout):
+                called.append("urllib")
+                time.sleep(0.9)
+                return None
+
+            client._get_urllib = _slow_urllib
+            client._get_requests = lambda u, t: (called.append("requests"), None)[1]
+            client._get_curl = lambda u, t: (called.append("curl"), None)[1]
+
+            res = client._get("https://example.invalid/stream/movie/tt1.json", timeout=1.0)
+            self.assertIsNone(res)
+            self.assertEqual(called, ["urllib"])
+            client.cache.close()
+
+    def test_sources_manager_skips_live_acestream_for_vod_and_reports_progress(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.mediacore.sources.live", "resources.lib.mediacore.sources.manager"),
+            settings={"acestream_enabled": "true"},
+        ) as ctx:
+            from resources.lib.mediacore.models import MediaItem, StreamRelease
+
+            mgr = ctx.manager.SourcesManager()
+            live_called = []
+            mgr.live.search = lambda item: (live_called.append(item), [])[1]
+            mgr.stremio.search = lambda item: [StreamRelease(source_name="Torrentio", title="Movie 1080p", info_hash="a" * 40)]
+            mgr.dht.search = lambda item: []
+
+            progress_ticks = []
+            releases = mgr.search_all(
+                MediaItem(media_type="movie", title="Dune", ids={"imdb": "tt1160419"}),
+                on_progress=lambda pct, msg: progress_ticks.append((pct, msg)),
+            )
+            self.assertEqual(live_called, [])
+            self.assertEqual(len(releases), 1)
+            self.assertEqual(len(progress_ticks), 2)
+
+    def test_streams_route_closes_directory_with_succeeded_false(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.cache", "resources.lib.ui", "resources.lib.router"),
+            select_choice=-1,
+        ) as ctx:
+            r = ctx.router.Router()
+            r.cache.set(
+                "streams_v2_tt0133093_movie",
+                [{"title": "Matrix.1999.1080p.Castellano", "name": "Torrentio", "infoHash": "b" * 40}],
+                ttl=3600,
+            )
+            r.dispatch(["plugin://plugin.video.stremio4kodi/", "12", "?action=streams&imdb_id=tt0133093&media_type=movie&title=Matrix"])
+            self.assertTrue(ctx.env.end_directory_calls)
+            _handle, succeeded, _upd, _c2d = ctx.env.end_directory_calls[-1]
+            self.assertFalse(succeeded)
+            r.cache.close()
+
+    def test_playback_monitor_skips_reopen_after_natural_completion(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.cache"),
+            settings={"reopen_streams_on_cancel": "true", "auto_next_episode": "false"},
+        ) as ctx:
+            import importlib
+            srv_mod = importlib.import_module("service")
+            importlib.reload(srv_mod)
+
+            db = ctx.cache.CacheDB(os.path.join(ctx.env.profile_dir, "srv.db"))
+            db.set("_playback_context", {"content_id": "tt0133093", "media_type": "movie", "title": "Matrix"}, ttl=3600)
+            mon = srv_mod.PlaybackMonitor(db)
+            mon._last_pos = 100.0
+            mon._last_dur = 100.0
+            mon.onPlayBackEnded()
+            mon._last_reopen_time = 0.0
+            mon._reopen_streams()
+
+            self.assertFalse(any("Container.Update" in cmd for cmd in ctx.env.builtins))
+            db.close()
+
+    def test_rtn_and_ranker_multi_language_priority_without_hiding_others(self):
+        with install_kodi_stubs(
+            reload=(
+                "resources.lib.compat",
+                "resources.lib.config",
+                "resources.lib.rtn",
+                "resources.lib.mediacore.scoring.ranker",
+            ),
+            settings={
+                "priority_lang_1": "fr",
+                "priority_lang_2": "pt",
+                "priority_lang_3": "zh",
+                "spanish_filter_mode": "boost",
+                "torrent_sort": "Seeds",
+            },
+        ) as ctx:
+            from resources.lib.mediacore.models import StreamRelease
+
+            samples = {
+                "en": ctx.rtn.RTN.parse({"title": "Movie.2024.1080p.ENGLISH.WEB-DL"}),
+                "fr": ctx.rtn.RTN.parse({"title": "Movie.2024.1080p.TRUEFRENCH.WEB-DL"}),
+                "pt": ctx.rtn.RTN.parse({"title": "Movie.2024.1080p.PT-BR.DUBLADO"}),
+                "de": ctx.rtn.RTN.parse({"title": "Movie.2024.1080p.GERMAN.WEB-DL"}),
+                "it": ctx.rtn.RTN.parse({"title": "Movie.2024.1080p.ITALIANO.WEB-DL"}),
+                "hi": ctx.rtn.RTN.parse({"title": "Movie.2024.1080p.HINDI.WEB-DL"}),
+                "zh": ctx.rtn.RTN.parse({"title": "Movie.2024.1080p.MANDARIN.WEB-DL"}),
+            }
+            for iso, meta in samples.items():
+                self.assertIn(iso, meta["detected_langs"], f"{iso} not detected in {meta}")
+                lbl = ctx.rtn.RTN.format_label({"title": f"Movie.2024.1080p.{iso.upper()}"})
+                self.assertIsInstance(lbl, str)
+
+            r_en_high = StreamRelease(source_name="Torrentio", title="Movie.2024.1080p.ENGLISH.WEB-DL", info_hash="1" * 40, seeds=500)
+            r_pt = StreamRelease(source_name="Torrentio", title="Movie.2024.1080p.PT-BR.DUBLADO", info_hash="2" * 40, seeds=25)
+            r_fr = StreamRelease(source_name="Torrentio", title="Movie.2024.1080p.TRUEFRENCH.WEB-DL", info_hash="3" * 40, seeds=15)
+
+            ranker = ctx.ranker.ScoringEngine()
+            ranked = ranker.process_and_rank([r_en_high, r_pt, r_fr])
+            # All 3 streams remain visible; priority order FR > PT > EN despite higher seeds on EN
+            self.assertEqual([r.info_hash for r in ranked], ["3" * 40, "2" * 40, "1" * 40])
+
+    def test_launch_stream_and_monitor_populate_osd_metadata_and_thumb(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.cache", "resources.lib.ui", "resources.lib.router", "resources.lib.routes.common"),
+            settings={"tmdb_enabled": "true", "resume_enabled": "false"},
+        ) as ctx:
+            import importlib
+
+            r = ctx.router.Router()
+            r.base_url = "plugin://plugin.video.stremio4kodi/"
+            r.params = {"tmdb_id": "693134", "imdb_id": "tt15239678", "media_type": "movie", "title": "Dune 2"}
+            r.resolver.resolve = lambda s: "http://127.0.0.1:8090/stream/dune.mkv"
+            r.tmdb.get_details = lambda mt, tid: (
+                {
+                    "title": "Dune: Parte Dos",
+                    "original_title": "Dune: Part Two",
+                    "year": "2024",
+                    "description": "Paul Atreides se une a los Fremen.",
+                    "poster": "https://img.test/poster.jpg",
+                    "fanart": "https://img.test/fanart.jpg",
+                    "imdbRating": "8.4",
+                    "genres": ["Ciencia ficcion", "Aventura"],
+                    "duration": 9960,
+                },
+                {},
+            )
+
+            ctx.common.launch_stream(
+                r,
+                {"title": "Dune.2024.1080p.Castellano", "infoHash": "c" * 40},
+                "tt15239678",
+                "movie",
+                "Dune: Parte Dos",
+            )
+            self.assertEqual(len(ctx.env.played_urls), 1)
+            _url, li = ctx.env.played_urls[0]
+            self.assertEqual(li.art.get("thumb"), "https://img.test/poster.jpg")
+            self.assertEqual(li.art.get("poster"), "https://img.test/poster.jpg")
+            self.assertEqual(li.art.get("fanart"), "https://img.test/fanart.jpg")
+            self.assertEqual(li._info_tag.data.get("plot"), "Paul Atreides se une a los Fremen.")
+            self.assertEqual(li._info_tag.data.get("year"), 2024)
+            self.assertEqual(li._info_tag.data.get("duration"), 9960)
+            self.assertIn("Ciencia ficcion", li._info_tag.data.get("genre", []))
+
+            # PlaybackMonitor._apply_player_metadata re-applies tag on active video
+            ctx.env.playing_video = True
+            srv_mod = importlib.import_module("service")
+            importlib.reload(srv_mod)
+            mon = srv_mod.PlaybackMonitor(r.cache)
+            mon.onPlayBackStarted()
+            self.assertTrue(ctx.env.updated_info_tags)
+            upd = ctx.env.updated_info_tags[-1]
+            self.assertEqual(upd.art.get("thumb"), "https://img.test/poster.jpg")
+            self.assertEqual(upd._info_tag.data.get("plot"), "Paul Atreides se une a los Fremen.")
+            r.cache.close()
+
 
 if __name__ == "__main__":
     unittest.main()

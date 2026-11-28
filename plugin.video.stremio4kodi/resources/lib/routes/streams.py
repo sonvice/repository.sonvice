@@ -17,7 +17,7 @@ from resources.lib.routes.common import (
     make_fav_context,
 )
 from resources.lib.textutil import clean_text, sanitize_user_error
-from resources.lib.ui_async import CANCELLED, run_cancellable
+from resources.lib.ui_async import CANCELLED, ProgressReporter, run_cancellable
 
 
 def filter_stream_list(stream_list, only_spanish=False, only_debrid=False):
@@ -155,10 +155,13 @@ def streams(router):
             )
 
             core = MediaCore()
+            search_msg = clean_text(title or original_title or "Consultando addons...")
+            reporter = ProgressReporter(5, search_msg)
             releases = run_cancellable(
-                lambda: core.get_streams(item),
+                lambda: core.get_streams(item, on_progress=reporter.set),
                 heading="Buscando fuentes",
-                message=clean_text(title or original_title or "Consultando addons..."),
+                message=search_msg,
+                reporter=reporter,
             )
             if releases is CANCELLED:
                 ui.show_notification("Busqueda cancelada.")
@@ -168,7 +171,8 @@ def streams(router):
             stream_list = _releases_to_stream_dicts(releases)
 
             if stream_list:
-                router.cache.set(cache_key, stream_list, ttl=1800)
+                stream_ttl = max(3600, Config.cache_ttl_seconds())
+                router.cache.set(cache_key, stream_list, ttl=stream_ttl)
 
         except Exception as e:
             log(f"Stream error: {e}", level="error")
@@ -187,12 +191,12 @@ def streams(router):
         return
 
     if Config.torrent_autoplay() and stream_list:
-        ui.end_directory(router.handle, succeeded=True)
+        ui.end_directory(router.handle, succeeded=False)
         launch_stream(router, stream_list[0], imdb_id, media_type, title)
         return
 
     try:
-        ui.end_directory(router.handle, succeeded=True)
+        ui.end_directory(router.handle, succeeded=False)
         only_spanish = False
         only_debrid = False
 

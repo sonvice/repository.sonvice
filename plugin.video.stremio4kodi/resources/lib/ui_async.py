@@ -6,7 +6,9 @@ Runs blocking I/O on a daemon worker thread while polling Kodi's DialogProgress
 and Monitor.waitForAbort every ~100ms so pressing Back cancels promptly instead
 of freezing the TV remote until HTTP timeouts expire.
 """
+import math
 import threading
+import time
 
 import xbmcgui
 
@@ -16,14 +18,37 @@ from resources.lib.textutil import clean_text
 CANCELLED = object()
 
 
-def run_cancellable(func, heading, message="", poll_interval=0.1):
-    """Run ``func()`` in a daemon thread with a cancellable DialogProgress.
+class ProgressReporter:
+    """Thread-safe monotonic progress and status carrier for run_cancellable."""
 
-    Returns ``CANCELLED`` if the user presses Cancel/Back or Kodi is shutting down,
-    re-raises any exception raised by ``func``, or returns ``func()``'s return value.
+    def __init__(self, initial_percent=5, initial_message=""):
+        self._lock = threading.Lock()
+        self._percent = max(0, min(95, int(initial_percent)))
+        self._message = clean_text(initial_message)
+
+    def set(self, percent, message=None):
+        with self._lock:
+            pct = max(0, min(95, int(percent)))
+            if pct > self._percent:
+                self._percent = pct
+            if message is not None:
+                self._message = clean_text(message)
+
+    def snapshot(self):
+        with self._lock:
+            return self._percent, self._message
+
+
+def run_cancellable(func, heading, message="", poll_interval=0.1, reporter=None):
+    """Run ``func()`` in a daemon thread with a cancellable, strictly monotonic DialogProgress.
+
+    Uses a smooth asymptotic curve combined with optional ``ProgressReporter`` updates so
+    the progress bar never jumps backward or loops repeatedly, reaching 100% only on finish.
+    Returns ``CANCELLED`` if cancelled/aborted, re-raises worker exceptions, or returns result.
     """
     done = threading.Event()
     result_box = {"value": None, "error": None}
+    tracker = reporter if reporter is not None else ProgressReporter(5, message)
 
     def _worker():
         try:
@@ -38,20 +63,28 @@ def run_cancellable(func, heading, message="", poll_interval=0.1):
 
     dlg = xbmcgui.DialogProgress()
     clean_heading = clean_text(heading) or "Stremio4Kodi"
-    clean_msg = clean_text(message)
-    dlg.create(clean_heading, clean_msg)
+    base_msg = clean_text(message)
+    dlg.create(clean_heading, base_msg)
 
-    tick = 0
+    start_ts = time.monotonic()
+    shown_pct = 5
     try:
         while not done.is_set():
             if compat.abort_requested() or dlg.iscanceled():
                 return CANCELLED
-            pct = 15 + ((tick * 7) % 75)
-            dlg.update(pct, clean_msg)
-            tick += 1
-            if compat.wait_for_abort(poll_interval):
+            elapsed = time.monotonic() - start_ts
+            # Smooth asymptotic curve 5% -> 90% (~4.5s half-life) that never rewinds
+            auto_pct = min(90, int(5 + 85 * (1.0 - math.exp(-elapsed / 4.5))))
+            rep_pct, rep_msg = tracker.snapshot()
+            target_pct = max(shown_pct, auto_pct, rep_pct)
+            shown_pct = min(95, target_pct)
+            dlg.update(shown_pct, rep_msg or base_msg)
+            if done.wait(timeout=poll_interval):
+                break
+            if compat.abort_requested():
                 return CANCELLED
-        dlg.update(100, clean_msg)
+        _, final_msg = tracker.snapshot()
+        dlg.update(100, final_msg or base_msg)
     finally:
         try:
             dlg.close()
