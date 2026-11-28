@@ -29,7 +29,7 @@ class DebridPlaybackProvider(BasePlaybackProvider):
         # Can handle if torrent hash or magnet link exists
         return release.is_torrent
 
-    def resolve(self, release: StreamRelease) -> PlaybackResult:
+    def resolve(self, release: StreamRelease, on_progress=None, cancel_event=None) -> PlaybackResult:
         if not self.is_configured():
             return PlaybackResult(
                 success=False,
@@ -39,6 +39,13 @@ class DebridPlaybackProvider(BasePlaybackProvider):
             )
 
         provider_name = self._client.get_active_provider_name()
+        if on_progress is not None:
+            try:
+                on_progress(30, f"Resolviendo enlace en {provider_name}...")
+            except Exception:
+                pass
+        if cancel_event is not None and cancel_event.is_set():
+            return PlaybackResult(success=False, provider=provider_name, title=release.title, cancelled_by_user=True)
         query = release.info_hash or release.magnet_uri or release.url
         log(f"Resolving via {provider_name}: {release.title} ({query[:40]}...)", level="info")
 

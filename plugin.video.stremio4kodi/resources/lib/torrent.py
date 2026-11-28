@@ -49,6 +49,7 @@ class TorrentResolver:
     def __init__(self):
         self.engine = Config.torrent_engine()
         self.rd = RealDebrid()
+        self.last_result = None
 
     def pause_elementum_torrents(self, exclude_hash=None):
         """
@@ -387,10 +388,10 @@ class TorrentResolver:
 
         return None
 
-    def resolve(self, stream):
+    def resolve(self, stream, on_progress=None, cancel_event=None):
         """
         Resolve a stream dict or StreamRelease to a playable URL.
-        Delegates to MediaCore Playback Orchestrator (TorrServer -> Debrid -> Elementum -> Direct).
+        Delegates to MediaCore Playback Orchestrator (Integrado -> TorrServer -> Debrid -> Elementum -> Direct).
         """
         try:
             from resources.lib.mediacore.models import StreamRelease
@@ -412,17 +413,27 @@ class TorrentResolver:
                     is_debrid_cached=stream.get("_debrid_cached", False),
                     debrid_provider=stream.get("_debrid_provider", ""),
                     source_name=stream.get("_addon") or stream.get("name") or "Torrent",
+                    extra={
+                        "season": stream.get("_season"),
+                        "episode": stream.get("_episode"),
+                    },
                 )
             elif hasattr(stream, "info_hash"):
                 rel = stream
             else:
                 return None
 
-            result = MediaCore().resolve_playback(rel)
+            result = MediaCore().resolve_playback(
+                rel,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+            self.last_result = result
             if result and result.success:
                 return result.url
             return None
         except Exception as e:
+            self.last_result = None
             log(f"MediaCore resolution exception: {e}", level="error")
             return None
 
@@ -469,6 +480,9 @@ class TorrentResolver:
 
     def is_engine_alive(self, engine_name, timeout=None):
         try:
+            if engine_name == "Integrado":
+                from resources.lib.engine.runtime import probe_alive
+                return probe_alive(Config.embedded_engine_url(), timeout=timeout or 0.8)
             if engine_name == "TorrServer":
                 host = (Config.torrserver_host() or "127.0.0.1").strip()
                 try:
@@ -506,11 +520,12 @@ class TorrentResolver:
         engine = Config.torrent_engine()
         preflight = Config.torrent_preflight_check()
 
-        # If user explicitly chose TorrServer, resolve() handles fast-probe (< 0.8s) and Elementum fallback
-        if engine == "TorrServer":
-            return "TorrServer"
+        if engine in ("Integrado", "TorrServer"):
+            return engine
 
         if engine == "Auto":
+            if self.is_engine_alive("Integrado", timeout=0.6):
+                return "Integrado"
             if self.is_engine_alive("TorrServer", timeout=0.8):
                 return "TorrServer"
             if self.is_engine_alive("Elementum"):
@@ -519,7 +534,7 @@ class TorrentResolver:
                 return "Elementum"
             if self.is_engine_alive("Torrest"):
                 return "Torrest"
-            return "TorrServer"
+            return "Integrado"
 
         if preflight:
             if engine == "Elementum" and not self.is_engine_alive("Elementum"):

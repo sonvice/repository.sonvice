@@ -421,8 +421,10 @@
       <div class="field">
         <label class="field-label" for="torrent_engine">Motor Preferido:</label>
         <select id="torrent_engine">
-          <option value="TorrServer">TorrServer (Recomendado: Máxima velocidad en RAM)</option>
+          <option value="Integrado">Motor Integrado (Recomendado: Plug &amp; Play sin Elementum)</option>
+          <option value="TorrServer">TorrServer (Servidor externo en RAM)</option>
           <option value="Elementum">Elementum (Clásico local)</option>
+          <option value="Auto">Automático</option>
         </select>
       </div>
       <div style="display: flex; gap: 10px;">
@@ -526,9 +528,10 @@
         </label>
       </div>
       <div class="field" style="margin-top: 12px;">
-        <label class="field-label" for="priority_lang_1">Idioma prioritario en streams (1º):</label>
+        <label class="field-label" for="priority_lang_1">Audio preferido en streams (1º):</label>
         <select id="priority_lang_1">
           <option value="es">Español</option>
+          <option value="vo">Idioma Original (V.O. / Sin doblaje)</option>
           <option value="en">Inglés</option>
           <option value="fr">Francés</option>
           <option value="pt">Portugués</option>
@@ -540,9 +543,10 @@
         </select>
       </div>
       <div class="field">
-        <label class="field-label" for="priority_lang_2">Idioma prioritario en streams (2º):</label>
+        <label class="field-label" for="priority_lang_2">Audio preferido en streams (2º):</label>
         <select id="priority_lang_2">
           <option value="none">Ninguno</option>
+          <option value="vo">Idioma Original (V.O.)</option>
           <option value="es">Español</option>
           <option value="en">Inglés</option>
           <option value="fr">Francés</option>
@@ -554,9 +558,10 @@
         </select>
       </div>
       <div class="field">
-        <label class="field-label" for="priority_lang_3">Idioma prioritario en streams (3º):</label>
+        <label class="field-label" for="priority_lang_3">Audio preferido en streams (3º):</label>
         <select id="priority_lang_3">
           <option value="none">Ninguno</option>
+          <option value="vo">Idioma Original (V.O.)</option>
           <option value="es">Español</option>
           <option value="en">Inglés</option>
           <option value="fr">Francés</option>
@@ -582,6 +587,57 @@
           <option value="strict">Estricto (Ocultar fuentes que no tengan español)</option>
           <option value="none">Desactivado</option>
         </select>
+      </div>
+      <div class="row-switch" style="margin-top: 12px;">
+        <div class="row-info">
+          <div class="title">Pre-descargar subtítulos al reproducir</div>
+          <div class="desc">Adjunta automáticamente subtítulos en tus idiomas prioritarios</div>
+        </div>
+        <label class="toggle">
+          <input type="checkbox" id="subs_auto_download">
+          <span class="toggle-slider"></span>
+        </label>
+      </div>
+      <div class="field" style="margin-top: 12px;">
+        <label class="field-label" for="subs_language">Tu idioma nativo (Subtítulos y línea superior en gris en Dual):</label>
+        <select id="subs_language" onchange="updateDualPreview()">
+          <option value="es">Español</option>
+          <option value="en">Inglés</option>
+          <option value="fr">Francés</option>
+          <option value="pt">Portugués</option>
+          <option value="de">Alemán</option>
+          <option value="it">Italiano</option>
+          <option value="hi">Hindi</option>
+          <option value="zh">Chino</option>
+        </select>
+      </div>
+      <div class="row-switch">
+        <div class="row-info">
+          <div class="title">Subtítulo Dual Bilingüe (Aprender idiomas)</div>
+          <div class="desc">Muestra tu idioma nativo arriba en gris y el idioma que aprendes abajo en blanco</div>
+        </div>
+        <label class="toggle">
+          <input type="checkbox" id="subs_dual_enabled" onchange="updateDualPreview()">
+          <span class="toggle-slider"></span>
+        </label>
+      </div>
+      <div class="field" style="margin-top: 12px;">
+        <label class="field-label" for="subs_learning_lang">Idioma que aprendes / practicas (Línea inferior en Dual):</label>
+        <select id="subs_learning_lang" onchange="updateDualPreview()">
+          <option value="none">Ninguno</option>
+          <option value="en">Inglés</option>
+          <option value="es">Español</option>
+          <option value="fr">Francés</option>
+          <option value="pt">Portugués</option>
+          <option value="de">Alemán</option>
+          <option value="it">Italiano</option>
+          <option value="hi">Hindi</option>
+          <option value="zh">Chino</option>
+        </select>
+      </div>
+      <div id="dual-preview" style="margin-top:10px;padding:12px;border-radius:10px;background:#0c1118;border:1px solid #263244;text-align:center;">
+        <div id="dual-preview-top" style="color:#B0BEC5;font-size:0.9rem;">Arriba (gris): Tu idioma nativo</div>
+        <div id="dual-preview-bot" style="color:#FFFFFF;font-size:1.05rem;font-weight:600;margin-top:4px;">Abajo (blanco): Idioma que aprendes</div>
       </div>
     </div>
   </section>
@@ -786,9 +842,25 @@
       }
       const st = document.getElementById('status-text');
       if (st) st.innerText = 'Kodi Sincronizado';
+      updateDualPreview();
     } catch (err) {
       showToast('Error sincronizando ajustes: ' + err.message, true);
     }
+  }
+
+  function updateDualPreview() {
+    const names = {es:'Español',en:'Inglés',fr:'Francés',pt:'Portugués',de:'Alemán',it:'Italiano',hi:'Hindi',zh:'Chino',none:'Ninguno'};
+    const nat = document.getElementById('subs_language')?.value || 'es';
+    const lrn = document.getElementById('subs_learning_lang')?.value || 'none';
+    const on = document.getElementById('subs_dual_enabled')?.checked;
+    const box = document.getElementById('dual-preview');
+    if (!box) return;
+    document.getElementById('dual-preview-top').innerText = on
+      ? `Arriba (gris): ${names[nat] || nat} (tu idioma nativo)`
+      : `Subtítulo único en: ${names[nat] || nat}`;
+    document.getElementById('dual-preview-bot').innerText = (on && lrn !== 'none')
+      ? `Abajo (blanco): ${names[lrn] || lrn} (idioma que aprendes)`
+      : '';
   }
 
   async function saveSettings(closeOnFinish = false) {
@@ -815,7 +887,8 @@
       'torznab_enabled', 'torznab_url', 'torznab_apikey',
       'download_playback_enabled', 'download_playback_path', 'download_playback_keep', 'download_direct_streams',
       'spanish_boost', 'spanish_filter_mode', 'spanish_variant',
-      'priority_lang_1', 'priority_lang_2', 'priority_lang_3'
+      'priority_lang_1', 'priority_lang_2', 'priority_lang_3',
+      'subs_language', 'subs_auto_download', 'subs_dual_enabled', 'subs_learning_lang'
     ];
 
     const settings = {};

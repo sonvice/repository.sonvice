@@ -139,7 +139,7 @@ class SetupRequestHandler(BaseHTTPRequestHandler):
             # Exportar configuración actual de Kodi al móvil
             config_data = {
                 # Motores & Prioridades
-                "torrent_engine": _get_setting("torrent_engine", "TorrServer"),
+                "torrent_engine": _get_setting("torrent_engine", "Integrado"),
                 "torrserver_host": _get_setting("torrserver_host", "127.0.0.1"),
                 "torrserver_port": _get_setting("torrserver_port", "8090"),
                 "torrserver_auth": _get_setting("torrserver_auth", "false") == "true",
@@ -185,6 +185,10 @@ class SetupRequestHandler(BaseHTTPRequestHandler):
                 "priority_lang_1": _get_setting("priority_lang_1", "es"),
                 "priority_lang_2": _get_setting("priority_lang_2", "none"),
                 "priority_lang_3": _get_setting("priority_lang_3", "none"),
+                "subs_language": _get_setting("subs_language", "es"),
+                "subs_auto_download": _get_setting("subs_auto_download", "true") == "true",
+                "subs_dual_enabled": _get_setting("subs_dual_enabled", "false") == "true",
+                "subs_learning_lang": _get_setting("subs_learning_lang", "en"),
                 "spanish_boost": _get_setting("spanish_boost", "true") == "true",
                 "spanish_filter_mode": _get_setting("spanish_filter_mode", "boost"),
                 "spanish_variant": _get_setting("spanish_variant", "all"),

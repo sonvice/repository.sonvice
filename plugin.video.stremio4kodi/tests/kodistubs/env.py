@@ -330,7 +330,10 @@ def _make_modules(env):
 
     # xbmcvfs
     xbmcvfs = types.ModuleType("xbmcvfs")
-    xbmcvfs.translatePath = lambda p: p.replace("special://profile/addon_data/plugin.video.stremio4kodi/", env.profile_dir + os.sep)
+    xbmcvfs.translatePath = (
+        lambda p: p.replace("special://profile/addon_data/plugin.video.stremio4kodi/", env.profile_dir + os.sep)
+        .replace("special://temp/", os.path.join(env.profile_dir, "temp") + os.sep)
+    )
     xbmcvfs.exists = os.path.exists
     xbmcvfs.mkdirs = lambda p: os.makedirs(p, exist_ok=True)
 

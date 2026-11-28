@@ -112,6 +112,14 @@ class PlaybackMonitor(xbmc.Player):
             )
             if self.isPlayingVideo():
                 updater(li)
+                subs = context.get("subtitles") or []
+                last_url = str(self.cache.get("_last_played_url") or "")
+                # ListItem.setSubtitles() already attaches subs for direct HTTP/local streams;
+                # only push via Player.setSubtitles when PlayMedia (plugin://) stripped ListItem subs.
+                if subs and last_url.startswith("plugin://") and hasattr(self, "setSubtitles"):
+                    self.setSubtitles(subs[0])
+                    if hasattr(self, "showSubtitles"):
+                        self.showSubtitles(True)
         except Exception as e:
             log(f"Player metadata refresh notice: {e}", level="debug")
 
@@ -130,6 +138,20 @@ class PlaybackMonitor(xbmc.Player):
             if self.cache.get("_is_launching_playback"):
                 return
             import urllib.request, json
+            # Clean active embedded engine torrent session (frees RAM/cache immediately on TV Boxes)
+            try:
+                import re
+                last_url = str(self.cache.get("_last_played_url") or "")
+                emb_base = Config.embedded_engine_url()
+                if emb_base and last_url.startswith(emb_base):
+                    m_ih = re.search(r"/([a-fA-F0-9]{40})/", last_url)
+                    if m_ih:
+                        from resources.lib.engine import get_supervisor
+                        if get_supervisor().remove_torrent(m_ih.group(1), server_url=emb_base):
+                            log(f"Cleaned Embedded engine torrent session on stop: {m_ih.group(1)}", level="info")
+            except Exception:
+                pass
+
             # Stop Torrest active torrents
             try:
                 req = urllib.request.Request("http://127.0.0.1:61235/torrents", headers={"User-Agent": "Kodi"})
@@ -301,8 +323,12 @@ class PlaybackMonitor(xbmc.Player):
             
             if progress is None:
                 try:
-                    pos = self.getTime()
-                    dur = self.getTotalTime()
+                    if self.isPlaying():
+                        pos = self.getTime()
+                        dur = self.getTotalTime()
+                    else:
+                        pos = self._last_pos
+                        dur = self._last_dur
                     if dur > 0:
                         progress = (pos / dur) * 100
                     else:
@@ -501,7 +527,7 @@ class PlaybackMonitor(xbmc.Player):
                 from resources.lib import compat
                 if compat.wait_for_abort(1.0):
                     return
-                if not self.cache.get("_is_launching_playback") and not self._playing:
+                if not self.cache.get("_is_launching_playback") and not self._playing and not self.isPlaying():
                     xbmc.executebuiltin(f"Container.Update({url})")
 
             import threading
@@ -538,15 +564,23 @@ class StremioService(xbmc.Monitor):
         except Exception:
             pass
 
-        # Pause Elementum background torrents on startup / cleanup (only finished/seeding, never active/buffering)
+        # Clean/pause leftover Elementum background torrents on startup when nothing is playing
         try:
+            from resources.lib.config import Config
+            keep_dl = Config.download_playback_enabled()
             elem_req = urllib.request.Request("http://127.0.0.1:65220/torrents/list", headers={"User-Agent": "Kodi"})
             with urllib.request.urlopen(elem_req, timeout=1.5) as r:
                 elem_torrents = json.loads(r.read().decode())
                 for t in elem_torrents:
                     tid = t.get("id")
+                    if not tid:
+                        continue
                     status = str(t.get("status") or "")
-                    if tid and status not in ("Paused", "Buffering", "Downloading", "Allocating"):
+                    if not keep_dl:
+                        del_req = urllib.request.Request(f"http://127.0.0.1:65220/torrents/delete/{tid}?files=false")
+                        urllib.request.urlopen(del_req, timeout=1.5)
+                        log(f"Cleaned leftover Elementum torrent on startup: {tid} ({t.get('name', '')})", level="info")
+                    elif status != "Paused":
                         pause_req = urllib.request.Request(f"http://127.0.0.1:65220/torrents/pause/{tid}")
                         urllib.request.urlopen(pause_req, timeout=1.5)
                         log(f"Paused Elementum torrent on startup: {tid} ({t.get('name', '')})", level="info")
@@ -574,9 +608,37 @@ class StremioService(xbmc.Monitor):
         except Exception as e:
             log(f"Notice: Kodi subtitle settings config: {e}", level="debug")
 
+    def _start_embedded_engine_bg(self):
+        """Boot the embedded engine silently in background when Integrado/Auto is active."""
+        try:
+            if Config.torrent_engine() not in ("Integrado", "Auto"):
+                return
+            import threading
+
+            def _boot():
+                try:
+                    from resources.lib.engine import get_supervisor
+                    profile_dir, cache_root = Config.embedded_engine_dirs()
+                    get_supervisor().ensure_running(
+                        profile_dir=profile_dir,
+                        cache_root=cache_root,
+                        addon_id=Config.ADDON_ID,
+                        server_url=Config.embedded_engine_url(),
+                        download_if_missing=True,
+                        memory_cache_mb=Config.embedded_cache_mb(),
+                    )
+                except Exception as exc:
+                    log(f"Embedded engine startup notice: {exc}", level="debug")
+
+            threading.Thread(target=_boot, name="s4k-embedded-boot", daemon=True).start()
+        except Exception:
+            pass
+
     def run(self):
-        # Initial cleanup after 5s wait for engines to initialize
-        if not self.waitForAbort(5):
+        # Initial cleanup and embedded engine bootstrap
+        if not self.waitForAbort(2):
+            self._start_embedded_engine_bg()
+        if not self.waitForAbort(3):
             self._clean_abandoned_torrents()
             self._configure_kodi_subtitles_default()
 
@@ -603,6 +665,11 @@ class StremioService(xbmc.Monitor):
                 except Exception:
                     pass
 
+        try:
+            from resources.lib.engine import get_supervisor
+            get_supervisor().stop()
+        except Exception:
+            pass
         log("Service stopped", level="info")
 
 

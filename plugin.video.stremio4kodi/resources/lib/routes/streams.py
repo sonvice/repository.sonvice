@@ -20,14 +20,62 @@ from resources.lib.textutil import clean_text, sanitize_user_error
 from resources.lib.ui_async import CANCELLED, ProgressReporter, run_cancellable
 
 
-def filter_stream_list(stream_list, only_spanish=False, only_debrid=False):
-    """Filter formatted stream dicts by Spanish audio/VOSE or cached Debrid status."""
+def get_stream_filter_cycle():
+    """Return ordered language filter cycle: All -> priority langs -> V.O."""
+    cycle = [""]
+    for code in (Config.priority_languages() or ["es"]):
+        if code and code not in cycle:
+            cycle.append(code)
+    if "vo" not in cycle:
+        cycle.append("vo")
+    return cycle
+
+
+def _format_filter_label(code):
+    names = {
+        "": "Todos",
+        "es": "Solo Espanol",
+        "en": "Solo Ingles",
+        "fr": "Solo Frances",
+        "pt": "Solo Portugues",
+        "de": "Solo Aleman",
+        "it": "Solo Italiano",
+        "hi": "Solo Hindi",
+        "zh": "Solo Chino",
+        "vo": "Modo V.O. (Original)",
+    }
+    return names.get(code, f"Solo {code.upper()}")
+
+
+def filter_stream_list(stream_list, only_spanish=False, only_debrid=False, lang_filter=""):
+    """Filter formatted stream dicts by priority language, V.O. mode, or cached Debrid status."""
     from resources.lib.rtn import RTN
 
+    active_lang = (lang_filter or "").strip().lower()
+    if only_spanish and not active_lang:
+        active_lang = "es"
+
     filtered = list(stream_list or [])
-    if only_spanish:
+    if active_lang == "vo":
+        filtered = [
+            s for s in filtered
+            if RTN.parse(dict(s)).get("language") not in ("CAST", "LAT")
+        ]
+    elif active_lang == "es":
         es_langs = {"CAST", "LAT", "DUAL", "MULTI", "VOSE"}
-        filtered = [s for s in filtered if RTN.parse(dict(s)).get("language") in es_langs]
+        filtered = [
+            s for s in filtered
+            if (
+                RTN.parse(dict(s)).get("language") in es_langs
+                or "es" in (RTN.parse(dict(s)).get("detected_langs") or [])
+            )
+        ]
+    elif active_lang:
+        filtered = [
+            s for s in filtered
+            if active_lang in (RTN.parse(dict(s)).get("detected_langs") or [])
+        ]
+
     if only_debrid:
         filtered = [s for s in filtered if bool(s.get("_debrid_cached") or s.get("_debrid_provider"))]
     return filtered
@@ -76,6 +124,46 @@ def _releases_to_stream_dicts(releases):
     return streams_list
 
 
+def _resolve_tmdb_meta_for_streams(router, imdb_id, tmdb_id, media_type, title, original_title, season, episode, reporter=None):
+    """Resolve missing IMDb ID and original title from TMDB inside cancellable worker."""
+    resolved_imdb = imdb_id
+    resolved_orig = original_title
+
+    if not resolved_imdb or resolved_imdb.startswith("tmdb:"):
+        if tmdb_id:
+            if reporter is not None:
+                reporter.set(8, "Resolviendo identificador TMDB...")
+            try:
+                tmdb_media = "movie" if media_type == "movie" else "tv"
+                resolved_tt = router.tmdb.get_external_ids(tmdb_media, tmdb_id)
+                if resolved_tt and resolved_tt.startswith("tt"):
+                    resolved_imdb = (
+                        f"{resolved_tt}:{season}:{episode}"
+                        if (media_type == "series" and season and episode)
+                        else resolved_tt
+                    )
+            except Exception as e:
+                log(f"Error resolving external ID in streams: {e}", level="error")
+    elif media_type == "series" and season and episode and ":" not in resolved_imdb:
+        resolved_imdb = f"{resolved_imdb}:{season}:{episode}"
+
+    if tmdb_id and (not resolved_orig or resolved_orig == title):
+        try:
+            item_details, _ = router.tmdb.get_details("movie" if media_type == "movie" else "tv", tmdb_id)
+            if item_details:
+                orig = item_details.get("original_title") or item_details.get("title")
+                if orig:
+                    resolved_orig = (
+                        f"{orig} S{int(season):02d}E{int(episode):02d}"
+                        if (media_type == "series" and season and episode)
+                        else orig
+                    )
+        except Exception as e:
+            log(f"Error resolving TMDB details in streams: {e}", level="error")
+
+    return resolved_imdb, resolved_orig
+
+
 def streams(router):
     imdb_id = router.params.get("imdb_id", "")
     tmdb_id = router.params.get("tmdb_id", "")
@@ -94,35 +182,27 @@ def streams(router):
             season = parts[2]
             episode = parts[3]
 
-    if not imdb_id or imdb_id.startswith("tmdb:"):
-        if tmdb_id:
-            try:
-                tmdb_media = "movie" if media_type == "movie" else "tv"
-                resolved_tt = router.tmdb.get_external_ids(tmdb_media, tmdb_id)
-                if resolved_tt and resolved_tt.startswith("tt"):
-                    imdb_id = f"{resolved_tt}:{season}:{episode}" if (media_type == "series" and season and episode) else resolved_tt
-            except Exception as e:
-                log(f"Error resolving external ID in streams: {e}", level="error")
-    elif media_type == "series" and season and episode and ":" not in imdb_id:
+    if imdb_id and not imdb_id.startswith("tmdb:") and media_type == "series" and season and episode and ":" not in imdb_id:
         imdb_id = f"{imdb_id}:{season}:{episode}"
 
-    if tmdb_id:
-        try:
-            if not original_title or original_title == title:
-                item_details, _ = router.tmdb.get_details("movie" if media_type == "movie" else "tv", tmdb_id)
-                if item_details:
-                    orig = item_details.get("original_title") or item_details.get("title")
-                    if orig:
-                        original_title = f"{orig} S{int(season):02d}E{int(episode):02d}" if (media_type == "series" and season and episode) else orig
-        except Exception as e:
-            log(f"Error resolving TMDB details in streams: {e}", level="error")
-
     refresh = router.params.get("refresh") == "true"
-    cache_key = f"streams_v2_{imdb_id}_{media_type}"
+    rank_sig = (
+        f"4.3.6:{Config.torrent_sort()}:{','.join(Config.priority_languages())}:"
+        f"{Config.spanish_filter_mode()}:{Config.spanish_variant()}"
+    )
+    stored_sig = router.cache.get("_s4k_rank_sig")
+    if stored_sig and stored_sig != rank_sig:
+        router.cache.delete_prefix("streams_v3_")
+        router.cache.delete_prefix("mediacore:streams:v3:")
+    if stored_sig != rank_sig:
+        router.cache.set("_s4k_rank_sig", rank_sig, ttl=86400 * 30)
+
+    has_concrete_imdb = bool(imdb_id and not imdb_id.startswith("tmdb:"))
+    cache_key = f"streams_v3_{imdb_id}_{media_type}"
     lock_key = f"searching_{cache_key}"
 
     stream_list = None
-    if not refresh:
+    if not refresh and has_concrete_imdb:
         stream_list = router.cache.get(cache_key)
         if not stream_list and router.cache.get(lock_key):
             for _ in range(12):
@@ -142,33 +222,58 @@ def streams(router):
             from resources.lib.mediacore.models import MediaItem
             from resources.lib.mediacore.orchestrator import MediaCore
 
-            clean_tt = imdb_id.split(":")[0] if imdb_id and imdb_id.startswith("tt") else ""
-            clean_tmdb = tmdb_id if str(tmdb_id).isdigit() else None
-            m_type = "series" if media_type == "series" else "movie"
-
-            item = MediaItem(
-                media_type=m_type,
-                title=title or original_title or "Media",
-                ids={"imdb": clean_tt, "tmdb": clean_tmdb},
-                season=int(season) if season and str(season).isdigit() else None,
-                episode=int(episode) if episode and str(episode).isdigit() else None,
-            )
-
-            core = MediaCore()
             search_msg = clean_text(title or original_title or "Consultando addons...")
             reporter = ProgressReporter(5, search_msg)
-            releases = run_cancellable(
-                lambda: core.get_streams(item, on_progress=reporter.set),
+            state = {"imdb_id": imdb_id, "stream_list": None, "cache_key": cache_key}
+
+            def _fetch_all():
+                res_imdb, res_orig = _resolve_tmdb_meta_for_streams(
+                    router,
+                    imdb_id,
+                    tmdb_id,
+                    media_type,
+                    title,
+                    original_title,
+                    season,
+                    episode,
+                    reporter=reporter,
+                )
+                state["imdb_id"] = res_imdb
+                res_cache_key = f"streams_v3_{res_imdb}_{media_type}"
+                state["cache_key"] = res_cache_key
+
+                if not refresh and res_imdb and res_cache_key != cache_key:
+                    cached_after = router.cache.get(res_cache_key)
+                    if cached_after:
+                        return cached_after
+
+                clean_tt = res_imdb.split(":")[0] if res_imdb and res_imdb.startswith("tt") else ""
+                clean_tmdb = tmdb_id if str(tmdb_id).isdigit() else None
+                m_type = "series" if media_type == "series" else "movie"
+
+                item = MediaItem(
+                    media_type=m_type,
+                    title=title or res_orig or "Media",
+                    ids={"imdb": clean_tt, "tmdb": clean_tmdb},
+                    season=int(season) if season and str(season).isdigit() else None,
+                    episode=int(episode) if episode and str(episode).isdigit() else None,
+                )
+                releases = MediaCore().get_streams(item, on_progress=reporter.set)
+                return _releases_to_stream_dicts(releases)
+
+            stream_list = run_cancellable(
+                _fetch_all,
                 heading="Buscando fuentes",
                 message=search_msg,
                 reporter=reporter,
             )
-            if releases is CANCELLED:
+            if stream_list is CANCELLED:
                 ui.show_notification("Busqueda cancelada.")
                 ui.end_directory(router.handle, succeeded=False)
                 return
 
-            stream_list = _releases_to_stream_dicts(releases)
+            imdb_id = state["imdb_id"] or imdb_id
+            cache_key = state["cache_key"] or cache_key
 
             if stream_list:
                 stream_ttl = max(3600, Config.cache_ttl_seconds())
@@ -197,22 +302,31 @@ def streams(router):
 
     try:
         ui.end_directory(router.handle, succeeded=False)
-        only_spanish = False
+        filter_cycle = get_stream_filter_cycle()
+        filter_idx = 0
         only_debrid = False
+        failed_hashes = set()
 
         while not compat.abort_requested():
+            lang_filter = filter_cycle[filter_idx % len(filter_cycle)]
+            next_lang = filter_cycle[(filter_idx + 1) % len(filter_cycle)]
+
             visible_streams = filter_stream_list(
                 stream_list,
-                only_spanish=only_spanish,
+                lang_filter=lang_filter,
                 only_debrid=only_debrid,
             )
-            labels = [format_stream_label(s) for s in visible_streams]
+            labels = []
+            for s in visible_streams:
+                lbl = format_stream_label(s)
+                sh = str(s.get("infoHash") or s.get("info_hash") or "").lower()
+                if sh and sh in failed_hashes:
+                    lbl = f"[COLOR red][SIN RESPUESTA][/COLOR] {lbl}"
+                labels.append(lbl)
 
-            idx_es = len(labels)
+            idx_lang = len(labels)
             labels.append(
-                "[COLOR cyan]Filtro: Solo Espanol [ACTIVO - Pulsa para quitar][/COLOR]"
-                if only_spanish
-                else "[COLOR cyan]Filtrar: Solo Espanol[/COLOR]"
+                f"[COLOR cyan]Filtro Idioma: {_format_filter_label(lang_filter)} (Pulsa -> {_format_filter_label(next_lang)})[/COLOR]"
             )
             idx_db = len(labels)
             labels.append(
@@ -228,8 +342,8 @@ def streams(router):
 
             if choice < 0:
                 return
-            if choice == idx_es:
-                only_spanish = not only_spanish
+            if choice == idx_lang:
+                filter_idx = (filter_idx + 1) % len(filter_cycle)
                 continue
             if choice == idx_db:
                 only_debrid = not only_debrid
@@ -239,7 +353,14 @@ def streams(router):
                 router.params["refresh"] = "true"
                 return streams(router)
 
-            launch_stream(router, visible_streams[choice], imdb_id, media_type, title)
+            chosen_stream = visible_streams[choice]
+            launched = launch_stream(router, chosen_stream, imdb_id, media_type, title)
+            if not launched and Config.reopen_streams_on_cancel():
+                chosen_hash = str(chosen_stream.get("infoHash") or chosen_stream.get("info_hash") or "").lower()
+                last_res = getattr(router.resolver, "last_result", None)
+                if chosen_hash and getattr(last_res, "stalled", False):
+                    failed_hashes.add(chosen_hash)
+                continue
             return
 
     except Exception as e:
@@ -277,38 +398,83 @@ def search_subtitles(router):
 
     ui.show_notification("Buscando en OpenSubtitles...")
 
-    from resources.lib.subtitles import apply_subtitle_to_player, download_subtitle_file, fetch_subtitles_rich
+    from resources.lib.subtitles import (
+        apply_subtitle_to_player,
+        build_dual_subtitle_file,
+        download_subtitle_file,
+        fetch_subtitles_rich,
+        normalize_sub_iso,
+    )
 
-    subs = fetch_subtitles_rich(imdb_id, media_type, season, episode, timeout=8)
+    subs = run_cancellable(
+        lambda: fetch_subtitles_rich(imdb_id, media_type, season, episode, timeout=6),
+        heading="OpenSubtitles",
+        message="Buscando subtitulos...",
+    )
+    if subs is CANCELLED:
+        return
     if not subs:
         ui.show_notification("No se encontraron subtítulos en OpenSubtitles.")
         return
 
-    es_subs = [s for s in subs if s.get("lang") in ("spa", "es", "spl", "lat")]
-    en_subs = [s for s in subs if s.get("lang") in ("eng", "en")]
-    other_subs = [s for s in subs if s not in es_subs and s not in en_subs]
+    grouped = {}
+    for s in subs:
+        iso = s.get("iso1") or normalize_sub_iso(s.get("lang"))
+        grouped.setdefault(iso, []).append(s)
+
+    lang_order = list(Config.priority_languages() or ["es"])
+    if "en" not in lang_order:
+        lang_order.append("en")
+    for iso in grouped:
+        if iso not in lang_order:
+            lang_order.append(iso)
 
     options = []
-    if es_subs:
-        options.append(f"[ES] Español ({len(es_subs)} disponibles)")
-    if en_subs:
-        options.append(f"[EN] Inglés ({len(en_subs)} disponibles)")
-    if other_subs:
-        options.append(f"[Otros] Otros idiomas ({len(other_subs)} disponibles)")
-    options.append(f"Ver todos ({len(subs)} subtítulos)")
+    option_buckets = []
+    for iso in lang_order:
+        bucket = grouped.get(iso)
+        if not bucket:
+            continue
+        name = bucket[0].get("lang_name") or iso.upper()
+        options.append(f"[{iso.upper()}] {name} ({len(bucket)} disponibles)")
+        option_buckets.append(bucket)
+
+    dual_idx = None
+    if len(option_buckets) >= 2:
+        dual_idx = len(options)
+        options.append("[COLOR cyan]Generar Subtitulo Dual (Bilingue: Nativo + Objetivo)[/COLOR]")
+    options.append(f"Ver todos ({len(subs)} subtitulos)")
+    option_buckets.append(subs)
 
     selected_subs = subs
     if len(options) > 1:
         idx = xbmcgui.Dialog().select("Filtrar por idioma (OpenSubtitles)", options)
         if idx == -1:
             return
-        opt_text = options[idx]
-        if "Español" in opt_text:
-            selected_subs = es_subs
-        elif "Inglés" in opt_text:
-            selected_subs = en_subs
-        elif "Otros" in opt_text:
-            selected_subs = other_subs
+        if dual_idx is not None and idx == dual_idx:
+            lang_labels = [o for i, o in enumerate(options) if i < dual_idx]
+            p_i = xbmcgui.Dialog().select("Paso 1/2: Tu idioma NATIVO (linea superior gris)", lang_labels)
+            if p_i < 0:
+                return
+            l_i = xbmcgui.Dialog().select("Paso 2/2: Idioma que APRENDES (linea inferior)", lang_labels)
+            if l_i < 0:
+                return
+            p_sub = option_buckets[p_i][0]
+            l_sub = option_buckets[l_i][0]
+            p_path = download_subtitle_file(p_sub.get("url"), f"p_{p_sub.get('filename', '1.srt')}")
+            l_path = download_subtitle_file(l_sub.get("url"), f"l_{l_sub.get('filename', '2.srt')}")
+            dual_path = build_dual_subtitle_file(p_path, l_path, output_name=f"Dual - {title or imdb_id}.srt")
+            if not dual_path:
+                ui.show_notification("No se pudo generar el subtitulo dual.", icon=xbmcgui.NOTIFICATION_ERROR)
+                return
+            router.cache.set(f"selected_sub_{imdb_id}", dual_path, ttl=86400)
+            if apply_subtitle_to_player(dual_path):
+                ui.show_notification("Subtitulo Dual activado en el reproductor.")
+            else:
+                ui.show_notification("Subtitulo Dual guardado para reproduccion.")
+            return
+        bucket_idx = idx if (dual_idx is None or idx < dual_idx) else (idx - 1)
+        selected_subs = option_buckets[bucket_idx]
 
     items = []
     for s in selected_subs:

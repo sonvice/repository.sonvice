@@ -192,6 +192,209 @@ class TestMediaCore(unittest.TestCase):
             self.assertEqual(items[0]["id"], "tt1234567")
             client.cache.close()
 
+    def test_elementum_cancel_http_200_does_not_relaunch_and_cleans_up(self):
+        with install_kodi_stubs(
+            reload=(
+                "resources.lib.compat",
+                "resources.lib.config",
+                "resources.lib.cache",
+                "resources.lib.mediacore.playback.elementum",
+                "resources.lib.mediacore.playback.manager",
+            ),
+            settings={"download_playback_enabled": "false", "torrent_engine": "Elementum"},
+        ) as ctx:
+            from unittest.mock import patch
+            from resources.lib.mediacore.models import StreamRelease
+
+            prov = ctx.elementum.ElementumProvider()
+            prov.is_alive = lambda timeout=None: True
+            target_hash = "46f42952f650b0d0bc2cc8aa5a5edb99118553d9"
+            stale_hash = "92042d0b168998df9ac858d4dcdf9ba900d0f85f"
+            triggered = []
+
+            def fake_list(path, timeout=1.5):
+                if path == "/torrents/list":
+                    return [
+                        {"id": stale_hash, "info_hash": stale_hash, "status": "Downloading"},
+                        {"id": target_hash, "info_hash": target_hash, "status": "Buffering"},
+                    ]
+                return None
+
+            prov._api_get_json = fake_list
+            prov._api_trigger = lambda path, timeout=1.5: triggered.append(path) or True
+
+            class _FakeCancelResp:
+                headers = {}
+
+                def read(self, _n=-1):
+                    return b"User cancelled"
+
+            class _FakeOpener:
+                addheaders = []
+
+                def open(self, _url, timeout=300):
+                    return _FakeCancelResp()
+
+            with patch("urllib.request.build_opener", return_value=_FakeOpener()):
+                rel = StreamRelease(title="Modern Family S01E01", info_hash=target_hash)
+                res = prov.resolve(rel)
+
+            self.assertFalse(res.success)
+            self.assertTrue(res.cancelled_by_user)
+            self.assertEqual(res.url, "")
+            self.assertIn(f"/torrents/delete/{stale_hash}?files=false", triggered)
+            self.assertIn(f"/torrents/delete/{target_hash}?files=false", triggered)
+
+            # PlaybackManager must respect cancelled_by_user and NOT fall back to TorrServer
+            db_path = os.path.join(ctx.env.profile_dir, "test_elem_cancel.db")
+            cache = ctx.cache.CacheDB(db_path=db_path)
+            pm = ctx.manager.PlaybackManager(cache=cache)
+            pm.elementum = prov
+            torr_called = []
+            pm.torrserver.is_alive = lambda timeout=None: True
+            pm.torrserver.resolve = lambda _r: torr_called.append(True)
+            with patch("urllib.request.build_opener", return_value=_FakeOpener()):
+                pm_res = pm.resolve(rel, confirm_p2p=lambda: True)
+            self.assertFalse(pm_res.success)
+            self.assertTrue(pm_res.cancelled_by_user)
+            self.assertEqual(torr_called, [])
+            cache.close()
+
+    def test_elementum_auto_resumes_paused_fastresume_during_buffering(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.mediacore.playback.elementum"),
+            settings={"download_playback_enabled": "false"},
+        ) as ctx:
+            import threading
+            from resources.lib.mediacore.models import StreamRelease
+
+            prov = ctx.elementum.ElementumProvider()
+            target_hash = "46f42952f650b0d0bc2cc8aa5a5edb99118553d9"
+            resumed_event = threading.Event()
+            triggered = []
+
+            prov._api_get_json = lambda _p, timeout=1.5: [
+                {"id": target_hash, "info_hash": target_hash, "status": "Paused"}
+            ]
+
+            def fake_trigger(path, timeout=1.5):
+                triggered.append(path)
+                if path == f"/torrents/resume/{target_hash}":
+                    resumed_event.set()
+                return True
+
+            prov._api_trigger = fake_trigger
+            stop_event, _stalled, _t = prov._start_elementum_watchdog(target_hash, poll_interval=0.05)
+            try:
+                self.assertTrue(resumed_event.wait(1.5))
+                self.assertIn(f"/torrents/resume/{target_hash}", triggered)
+            finally:
+                stop_event.set()
+
+    def test_elementum_watchdog_detects_stall_and_falls_back_to_torrserver(self):
+        with install_kodi_stubs(
+            reload=(
+                "resources.lib.compat",
+                "resources.lib.config",
+                "resources.lib.cache",
+                "resources.lib.mediacore.playback.elementum",
+                "resources.lib.mediacore.playback.manager",
+            ),
+            settings={"download_playback_enabled": "false", "torrent_engine": "Elementum"},
+        ) as ctx:
+            from resources.lib.mediacore.models import PlaybackResult, StreamRelease
+
+            prov = ctx.elementum.ElementumProvider()
+            target_hash = "92042d0b168998df9ac858d4dcdf9ba900d0f85f"
+            deleted = []
+
+            prov._api_get_json = lambda _p, timeout=1.5: [
+                {
+                    "id": target_hash,
+                    "info_hash": target_hash,
+                    "status": "Downloading",
+                    "progress": 0,
+                    "download_rate": 0,
+                    "seeders": 0,
+                }
+            ]
+            prov._api_trigger = lambda path, timeout=1.5: deleted.append(path) or True
+
+            stop_event, stalled_event, _t = prov._start_elementum_watchdog(
+                target_hash,
+                poll_interval=0.05,
+                zero_rate_stall_secs=0.2,
+                zero_seed_stall_secs=0.12,
+            )
+            try:
+                self.assertTrue(stalled_event.wait(1.5))
+                self.assertIn(f"/torrents/delete/{target_hash}?files=false", deleted)
+            finally:
+                stop_event.set()
+
+            # PlaybackManager should fall back to active TorrServer when Elementum stalled (not user-cancelled)
+            db_path = os.path.join(ctx.env.profile_dir, "test_elem_stall.db")
+            cache = ctx.cache.CacheDB(db_path=db_path)
+            pm = ctx.manager.PlaybackManager(cache=cache)
+            pm.elementum.resolve = lambda r: PlaybackResult(
+                success=False,
+                provider="Elementum",
+                title=r.title,
+                error="Torrent atascado (0 B/s)",
+                stalled=True,
+                cancelled_by_user=False,
+            )
+            pm.torrserver.is_alive = lambda timeout=None: True
+            pm.torrserver.resolve = lambda r: PlaybackResult(
+                success=True,
+                url="http://127.0.0.1:8090/stream/ep.mkv?index=1&play",
+                provider="TorrServer",
+                title=r.title,
+            )
+            notices = []
+            rel = StreamRelease(title="Modern Family S01E01", info_hash=target_hash)
+            res = pm.resolve(rel, confirm_p2p=lambda: True, notify_fn=notices.append)
+            self.assertTrue(res.success)
+            self.assertEqual(res.provider, "TorrServer")
+            self.assertTrue(any("TorrServer" in n for n in notices))
+            cache.close()
+
+    def test_fastresume_cleanup_and_elementum_buffer_tuning(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.dependencies"),
+            settings={"elementum_auto_config": "true", "download_playback_enabled": "false"},
+        ) as ctx:
+            import xml.etree.ElementTree as ET
+            import xbmcvfs
+
+            ctx.dependencies.ensure_elementum_config()
+            settings_path = os.path.join(
+                xbmcvfs.translatePath("special://profile/addon_data/plugin.video.elementum"),
+                "settings.xml",
+            )
+            tree = ET.parse(settings_path)
+            vals = {s.get("id"): s.text for s in tree.getroot().findall("setting")}
+            self.assertEqual(vals.get("auto_kodi_buffer_size"), "false")
+            self.assertEqual(vals.get("buffer_size"), "25")
+            self.assertEqual(vals.get("keep_downloading"), "2")
+            self.assertEqual(vals.get("autoload_torrents"), "false")
+            self.assertEqual(vals.get("autoload_torrents_paused"), "false")
+
+            torrents_dir = xbmcvfs.translatePath("special://temp/elementum_torrents")
+            os.makedirs(torrents_dir, exist_ok=True)
+            h = "46f42952f650b0d0bc2cc8aa5a5edb99118553d9"
+            fr_file = os.path.join(torrents_dir, f"{h}.fastresume")
+            tor_file = os.path.join(torrents_dir, f"{h}.torrent")
+            with open(fr_file, "wb") as f:
+                f.write(b"pausedi1e")
+            with open(tor_file, "wb") as f:
+                f.write(b"d8:announce0:e")
+
+            removed = ctx.dependencies.cleanup_elementum_fastresume(h)
+            self.assertEqual(removed, 2)
+            self.assertFalse(os.path.exists(fr_file))
+            self.assertFalse(os.path.exists(tor_file))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -112,7 +112,22 @@ class Config(metaclass=_LazyPathMeta):
     # ── Torrents ───────────────────────────────────────────
     @staticmethod
     def torrent_engine():
-        return compat.setting_str("torrent_engine", "TorrServer")
+        return compat.setting_str("torrent_engine", "Integrado")
+
+    @staticmethod
+    def embedded_engine_url():
+        raw = compat.setting_str("embedded_engine_url", "http://127.0.0.1:11470").strip()
+        return raw.rstrip("/") or "http://127.0.0.1:11470"
+
+    @staticmethod
+    def embedded_cache_mb():
+        return compat.setting_int("embedded_cache_mb", 48, minimum=16, maximum=512)
+
+    @staticmethod
+    def embedded_engine_dirs():
+        profile_dir = compat.addon_profile_dir()
+        cache_root = os.path.join(compat.translate_path("special://temp"), "stremio4kodi_engine")
+        return profile_dir, cache_root
 
     @staticmethod
     def torrserver_host():
@@ -245,7 +260,7 @@ class Config(metaclass=_LazyPathMeta):
         return compat.setting_bool("trakt_sync_watched", True)
 
     # ── Stream Languages & Preferences ─────────────────────
-    SUPPORTED_PRIORITY_LANGS = ("es", "en", "fr", "pt", "de", "it", "hi", "zh")
+    SUPPORTED_PRIORITY_LANGS = ("vo", "es", "en", "fr", "pt", "de", "it", "hi", "zh")
 
     @staticmethod
     def spanish_boost():
@@ -289,12 +304,29 @@ class Config(metaclass=_LazyPathMeta):
 
     # ── Subtitles ──────────────────────────────────────────
     @staticmethod
+    def subs_enabled():
+        return compat.setting_bool("subs_enabled", True)
+
+    @staticmethod
     def subs_auto_search():
         return compat.setting_bool("subs_auto_search_v2", False)
 
     @staticmethod
+    def subs_auto_download():
+        return compat.setting_bool("subs_auto_download", True)
+
+    @staticmethod
+    def subs_dual_enabled():
+        return compat.setting_bool("subs_dual_enabled", False)
+
+    @staticmethod
+    def subs_learning_lang():
+        val = compat.setting_str("subs_learning_lang", "en").strip().lower()
+        return "" if val in ("", "none") else val
+
+    @staticmethod
     def subs_language():
-        return compat.setting_str("subs_language", "es")
+        return compat.setting_str("subs_language", "es").strip().lower() or "es"
 
     # ── Playback ───────────────────────────────────────────
     @staticmethod

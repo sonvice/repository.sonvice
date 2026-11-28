@@ -63,14 +63,19 @@ class ScoringEngine:
         if not priority_langs:
             return 0.0
         rel_langs = ScoringEngine._release_iso_langs(release)
+        v_up = str(release.variant).upper()
         total = len(priority_langs)
         for idx, iso in enumerate(priority_langs):
-            if iso in rel_langs:
+            if iso == "vo":
+                # Original audio (V.O. / VOSE / foreign tracks not flagged as Spanish dub)
+                if v_up not in ("CAST", "CASTELLANO", "LAT", "LATINO"):
+                    return float((total - idx) * 10)
+            elif iso in rel_langs:
                 tier = float((total - idx) * 10)
-                if iso == "es" and str(release.variant).upper() == "VOSE":
+                if iso == "es" and v_up == "VOSE":
                     tier -= 5.0
                 return tier
-        if str(release.variant).upper() in ("MULTI", "MULTIAUDIO"):
+        if v_up in ("MULTI", "MULTIAUDIO"):
             return 2.0
         return 0.0
 
@@ -226,13 +231,21 @@ class ScoringEngine:
             rel.extra["_lang_rank"] = lang_rank
             ranked.append(rel)
 
-        # Sort while prioritizing configured languages among healthy/cached releases without dropping other languages
+        # Sort: instant streams (Debrid cached or direct HTTP URLs) prioritize configured language;
+        # P2P torrents put most-seeded healthy swarms at the very top first, then language priority.
+        def _is_instant(r: StreamRelease) -> int:
+            if r.is_debrid_cached:
+                return 1
+            if not r.is_torrent and str(r.url or "").lower().startswith(("http://", "https://")):
+                return 1
+            return 0
+
         if sort_by == "quality":
             ranked.sort(
                 key=lambda r: (
-                    1 if (r.is_debrid_cached or r.seeds > 0) else 0,
+                    _is_instant(r),
+                    1 if r.seeds > 0 else 0,
                     r.extra.get("_lang_rank", 0.0),
-                    r.is_debrid_cached,
                     r.score,
                     r.seeds,
                 ),
@@ -241,10 +254,10 @@ class ScoringEngine:
         elif sort_by == "size":
             ranked.sort(
                 key=lambda r: (
-                    1 if (r.is_debrid_cached or r.seeds > 0) else 0,
-                    r.extra.get("_lang_rank", 0.0),
-                    r.is_debrid_cached,
+                    _is_instant(r),
+                    1 if r.seeds > 0 else 0,
                     r.size_bytes,
+                    r.extra.get("_lang_rank", 0.0),
                     r.seeds,
                 ),
                 reverse=True,
@@ -252,10 +265,9 @@ class ScoringEngine:
         else:
             ranked.sort(
                 key=lambda r: (
-                    1 if (r.is_debrid_cached or r.seeds > 0) else 0,
-                    r.extra.get("_lang_rank", 0.0),
-                    r.is_debrid_cached,
-                    r.seeds,
+                    _is_instant(r),
+                    r.extra.get("_lang_rank", 0.0) if _is_instant(r) else r.seeds,
+                    r.seeds if _is_instant(r) else r.extra.get("_lang_rank", 0.0),
                     r.score,
                 ),
                 reverse=True,

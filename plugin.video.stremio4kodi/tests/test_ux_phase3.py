@@ -264,7 +264,7 @@ class TestPhase3UX(unittest.TestCase):
         ) as ctx:
             r = ctx.router.Router()
             r.cache.set(
-                "streams_v2_tt0133093_movie",
+                "streams_v3_tt0133093_movie",
                 [{"title": "Matrix.1999.1080p.Castellano", "name": "Torrentio", "infoHash": "b" * 40}],
                 ttl=3600,
             )
@@ -329,17 +329,24 @@ class TestPhase3UX(unittest.TestCase):
 
             r_en_high = StreamRelease(source_name="Torrentio", title="Movie.2024.1080p.ENGLISH.WEB-DL", info_hash="1" * 40, seeds=500)
             r_pt = StreamRelease(source_name="Torrentio", title="Movie.2024.1080p.PT-BR.DUBLADO", info_hash="2" * 40, seeds=25)
-            r_fr = StreamRelease(source_name="Torrentio", title="Movie.2024.1080p.TRUEFRENCH.WEB-DL", info_hash="3" * 40, seeds=15)
+            r_fr = StreamRelease(source_name="Torrentio", title="Movie.2024.1080p.TRUEFRENCH.WEB-DL", info_hash="3" * 40, seeds=25)
 
             ranker = ctx.ranker.ScoringEngine()
-            ranked = ranker.process_and_rank([r_en_high, r_pt, r_fr])
-            # All 3 streams remain visible; priority order FR > PT > EN despite higher seeds on EN
-            self.assertEqual([r.info_hash for r in ranked], ["3" * 40, "2" * 40, "1" * 40])
+            ranked = ranker.process_and_rank([r_pt, r_fr, r_en_high])
+            # In Seeds mode: highest-seed P2P stream sits at top (EN 500), then equal-seed ties follow FR > PT
+            self.assertEqual([r.info_hash for r in ranked], ["1" * 40, "3" * 40, "2" * 40])
+
+            # Cached Debrid / direct HTTP streams always sit at top prioritized by FR > PT > EN
+            r_pt_rd = StreamRelease(source_name="Torrentio", title="Movie.2024.1080p.PT-BR.DUBLADO", info_hash="4" * 40, seeds=5, is_debrid_cached=True, debrid_provider="RD")
+            r_fr_rd = StreamRelease(source_name="Torrentio", title="Movie.2024.1080p.TRUEFRENCH.WEB-DL", info_hash="5" * 40, seeds=1, is_debrid_cached=True, debrid_provider="RD")
+            r_direct_fr = StreamRelease(source_name="WebStreamr", title="Movie.2024.1080p.FRENCH", url="https://cdn.example.invalid/fr.mp4", seeds=0)
+            ranked_rd = ranker.process_and_rank([r_en_high, r_pt_rd, r_fr_rd, r_direct_fr])
+            self.assertEqual([r.url or r.info_hash for r in ranked_rd], ["5" * 40, "https://cdn.example.invalid/fr.mp4", "4" * 40, "1" * 40])
 
     def test_launch_stream_and_monitor_populate_osd_metadata_and_thumb(self):
         with install_kodi_stubs(
             reload=("resources.lib.compat", "resources.lib.config", "resources.lib.cache", "resources.lib.ui", "resources.lib.router", "resources.lib.routes.common"),
-            settings={"tmdb_enabled": "true", "resume_enabled": "false"},
+            settings={"tmdb_enabled": "true", "resume_enabled": "false", "subs_auto_download": "false"},
         ) as ctx:
             import importlib
 
@@ -390,6 +397,217 @@ class TestPhase3UX(unittest.TestCase):
             self.assertEqual(upd.art.get("thumb"), "https://img.test/poster.jpg")
             self.assertEqual(upd._info_tag.data.get("plot"), "Paul Atreides se une a los Fremen.")
             r.cache.close()
+
+    def test_tmdb_fetch_respects_single_timeout_budget(self):
+        with install_kodi_stubs(reload=("resources.lib.compat", "resources.lib.config", "resources.lib.cache", "resources.lib.tmdb")) as ctx:
+            client = ctx.tmdb.TMDBClient()
+            called = []
+            import urllib.request
+            orig_urlopen = urllib.request.urlopen
+
+            def _slow_urlopen(req, timeout=10):
+                called.append("urllib")
+                time.sleep(1.1)
+                raise TimeoutError("timed out")
+
+            try:
+                urllib.request.urlopen = _slow_urlopen
+                res = client._fetch_url("https://api.themoviedb.org/3/movie/1", timeout=2.0)
+                self.assertIsNone(res)
+                self.assertEqual(called, ["urllib"])
+            finally:
+                urllib.request.urlopen = orig_urlopen
+                client.cache.close()
+
+    def test_streams_resolves_tmdb_inside_cancellable_worker(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.cache", "resources.lib.ui", "resources.lib.router"),
+            progress_cancel_after=True,
+        ) as ctx:
+            r = ctx.router.Router()
+            tmdb_called_in_worker = []
+
+            def _slow_ext(mt, tid):
+                tmdb_called_in_worker.append((mt, tid))
+                time.sleep(0.2)
+                return "tt0133093"
+
+            r.tmdb.get_external_ids = _slow_ext
+            r.dispatch(["plugin://plugin.video.stremio4kodi/", "15", "?action=streams&imdb_id=tmdb:603&media_type=movie&title=Matrix"])
+            self.assertTrue(any(ev[0] == "create" for ev in ctx.env.progress_events))
+            self.assertFalse(ctx.env.end_directory_calls[-1][1])
+            r.cache.close()
+
+    def test_filter_stream_list_cycle_languages_and_vo_mode(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.routes.streams"),
+            settings={"priority_lang_1": "es", "priority_lang_2": "fr", "spanish_filter_mode": "boost"},
+        ) as ctx:
+            cycle = ctx.streams.get_stream_filter_cycle()
+            self.assertEqual(cycle, ["", "es", "fr", "vo"])
+
+            streams_data = [
+                {"title": "Film.2024.1080p.Castellano.x265"},
+                {"title": "Film.2024.1080p.TRUEFRENCH.WEB-DL"},
+                {"title": "Film.2024.1080p.ENGLISH.BluRay"},
+            ]
+            self.assertEqual(len(ctx.streams.filter_stream_list(streams_data, lang_filter="fr")), 1)
+            vo = ctx.streams.filter_stream_list(streams_data, lang_filter="vo")
+            # V.O. mode excludes Spanish-dubbed CAST/LAT releases while keeping FR/EN
+            self.assertEqual(len(vo), 2)
+
+    def test_dual_srt_merge_and_auto_attach_for_language_learning(self):
+        with install_kodi_stubs(
+            reload=(
+                "resources.lib.compat",
+                "resources.lib.config",
+                "resources.lib.cache",
+                "resources.lib.subtitles",
+                "resources.lib.routes.common",
+                "resources.lib.router",
+            ),
+            settings={
+                "subs_enabled": "true",
+                "subs_auto_download": "true",
+                "subs_dual_enabled": "true",
+                "subs_learning_lang": "fr",
+                "priority_lang_1": "es",
+                "tmdb_enabled": "false",
+                "resume_enabled": "false",
+            },
+        ) as ctx:
+            es_srt = "1\n00:00:01,000 --> 00:00:03,000\nHola mundo\n\n2\n00:00:05,000 --> 00:00:07,000\nSolo nativo\n"
+            fr_srt = "1\n00:00:01,100 --> 00:00:02,900\nBonjour tout le monde\n"
+            merged = ctx.subtitles.merge_dual_srt(es_srt, fr_srt)
+            self.assertIn('<font color="#B0BEC5">Hola mundo</font>\nBonjour tout le monde', merged)
+            self.assertIn('<font color="#B0BEC5">Solo nativo</font>', merged)
+
+            # Verify prepare_subtitles_for_playback builds Dual first and launch_stream attaches it
+            ctx.subtitles.fetch_subtitles_rich = lambda *a, **k: [
+                {"lang": "spa", "iso1": "es", "lang_name": "Espanol", "filename": "movie.es.srt", "url": "http://127.0.0.1/es.srt"},
+                {"lang": "fre", "iso1": "fr", "lang_name": "Frances", "filename": "movie.fr.srt", "url": "http://127.0.0.1/fr.srt"},
+            ]
+
+            def _fake_dl(url, filename=None):
+                p = os.path.join(ctx.subtitles._sub_temp_dir(), filename)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(es_srt if "es.srt" in str(url) else fr_srt)
+                return p
+
+            ctx.subtitles.download_subtitle_file = _fake_dl
+
+            r = ctx.router.Router()
+            r.resolver.resolve = lambda s: "http://127.0.0.1:8090/stream/film.mkv"
+            ctx.common.launch_stream(
+                r,
+                {"title": "Film.2024.1080p", "infoHash": "d" * 40},
+                "tt0133093",
+                "movie",
+                "Film",
+            )
+            self.assertEqual(len(ctx.env.played_urls), 1)
+            _url, li = ctx.env.played_urls[0]
+            self.assertTrue(li.subtitles)
+            self.assertIn("Dual [Gris ES - Abajo FR]", os.path.basename(li.subtitles[0]))
+            self.assertTrue(os.path.exists(li.subtitles[0]))
+            r.cache.close()
+
+    def test_any_native_language_user_can_learn_other_language_in_dual_and_vo(self):
+        with install_kodi_stubs(
+            reload=(
+                "resources.lib.compat",
+                "resources.lib.config",
+                "resources.lib.rtn",
+                "resources.lib.mediacore.scoring.ranker",
+                "resources.lib.subtitles",
+            ),
+            settings={
+                "priority_lang_1": "vo",
+                "subs_language": "en",
+                "subs_dual_enabled": "true",
+                "subs_learning_lang": "es",
+            },
+        ) as ctx:
+            from resources.lib.mediacore.models import StreamRelease
+
+            self.assertEqual(ctx.config.Config.priority_languages(), ["vo"])
+            r_dub = StreamRelease(source_name="Torrentio", title="Serie.S01E01.1080p.Castellano", info_hash="1" * 40, seeds=50)
+            r_vo = StreamRelease(source_name="Torrentio", title="Serie.S01E01.1080p.WEB-DL.x265", info_hash="2" * 40, seeds=50)
+            ranked = ctx.ranker.ScoringEngine().process_and_rank([r_dub, r_vo])
+            # With equal healthy seeds and priority_lang_1='vo', non-dubbed stream comes first while keeping dubbed option below
+            self.assertEqual([r.info_hash for r in ranked], ["2" * 40, "1" * 40])
+
+            es_srt = "1\n00:00:01,000 --> 00:00:03,000\nBuenos dias\n"
+            en_srt = "1\n00:00:01,000 --> 00:00:03,000\nGood morning\n"
+            ctx.subtitles.fetch_subtitles_rich = lambda *a, **k: [
+                {"lang": "spa", "iso1": "es", "lang_name": "Espanol", "filename": "s.es.srt", "url": "http://127.0.0.1/es.srt"},
+                {"lang": "eng", "iso1": "en", "lang_name": "English", "filename": "s.en.srt", "url": "http://127.0.0.1/en.srt"},
+            ]
+
+            def _fake_dl(url, filename=None):
+                p = os.path.join(ctx.subtitles._sub_temp_dir(), filename)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(es_srt if "es.srt" in str(url) else en_srt)
+                return p
+
+            ctx.subtitles.download_subtitle_file = _fake_dl
+            paths = ctx.subtitles.prepare_subtitles_for_playback("tt1234567", "movie")
+            self.assertTrue(paths)
+            self.assertIn("Dual [Gris EN - Abajo ES]", os.path.basename(paths[0]))
+            with open(paths[0], "r", encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertIn('<font color="#B0BEC5">Good morning</font>\nBuenos dias', content)
+
+    def test_torrserver_selects_matching_episode_from_season_pack_file_stats(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.mediacore.playback.torrserver"),
+        ) as ctx:
+            from resources.lib.mediacore.models import StreamRelease
+            import json
+            import urllib.request
+
+            prov = ctx.torrserver.TorrServerProvider(sleep_fn=lambda _s: None)
+            prov.is_alive = lambda timeout=None: True
+
+            class _Resp:
+                def __init__(self, payload):
+                    self._raw = json.dumps(payload).encode("utf-8")
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def read(self): return self._raw
+
+            orig_urlopen = urllib.request.urlopen
+            calls = []
+
+            def _fake_urlopen(req, timeout=1.0):
+                body = json.loads(req.data.decode("utf-8")) if req.data else {}
+                calls.append((req.full_url, body.get("action")))
+                if req.full_url.endswith("/settings"):
+                    return _Resp({"UseDisk": False})
+                if body.get("action") == "get":
+                    return _Resp({
+                        "file_stats": [
+                            {"id": 1, "path": "Modern Family/S01/Info.nfo", "length": 1024},
+                            {"id": 2, "path": "Modern Family/S01/Modern.Family.S01E01.1080p.mkv", "length": 900000000},
+                            {"id": 3, "path": "Modern Family/S02/Modern.Family.S02E05.1080p.mkv", "length": 1500000000},
+                        ]
+                    })
+                return _Resp({})
+
+            try:
+                urllib.request.urlopen = _fake_urlopen
+                rel = StreamRelease(
+                    title="Modern Family [S01-S11]",
+                    info_hash="e" * 40,
+                    file_idx=None,
+                    extra={"season": "1", "episode": "1"},
+                )
+                res = prov.resolve(rel)
+                self.assertTrue(res.success)
+                self.assertIn("index=2&play", res.url)
+                self.assertEqual(res.title, "Modern.Family.S01E01.1080p.mkv")
+            finally:
+                urllib.request.urlopen = orig_urlopen
 
 
 if __name__ == "__main__":

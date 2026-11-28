@@ -452,30 +452,120 @@ def launch_stream(router, stream, imdb_id, media_type, title):
         pass
     router.cache.set("_is_launching_playback", True, ttl=300)
     try:
-        playable_url = router.resolver.resolve(stream)
-        if not playable_url:
+        if isinstance(stream, dict):
+            if router.params.get("season") and not stream.get("_season"):
+                stream["_season"] = router.params.get("season")
+            if router.params.get("episode") and not stream.get("_episode"):
+                stream["_episode"] = router.params.get("episode")
+
+        def _resolve_with_callbacks(on_progress=None, cancel_event=None):
+            try:
+                return router.resolver.resolve(
+                    stream,
+                    on_progress=on_progress,
+                    cancel_event=cancel_event,
+                )
+            except TypeError:
+                return router.resolver.resolve(stream)
+
+        def _prepare_metadata_and_subs(playable_url, on_progress=None):
+            if on_progress is not None:
+                try:
+                    on_progress(88, "Cargando metadatos y subtitulos...")
+                except Exception:
+                    pass
+            context = _enrich_playback_metadata(router, imdb_id, media_type, title, stream)
+            season = context.get("season", "")
+            episode = context.get("episode", "")
+
+            try:
+                base_imdb = imdb_id.split(":")[0] if ":" in imdb_id else imdb_id
+                router.cache.add_history(base_imdb, media_type, title, context.get("poster", ""))
+            except Exception:
+                pass
+
+            sub_list = []
+            local_custom_sub = router.cache.get(f"selected_sub_{imdb_id}")
+            if local_custom_sub and os.path.exists(local_custom_sub):
+                sub_list.append(local_custom_sub)
+
+            if Config.subs_enabled() and Config.subs_auto_download() and imdb_id:
+                try:
+                    from resources.lib.subtitles import prepare_subtitles_for_playback
+                    auto_subs = prepare_subtitles_for_playback(
+                        imdb_id=imdb_id,
+                        media_type=media_type,
+                        season=season,
+                        episode=episode,
+                        max_per_lang=1,
+                        preferred_release=stream.get("title", ""),
+                    )
+                    for sp in auto_subs:
+                        if sp and sp not in sub_list:
+                            sub_list.append(sp)
+                except Exception as se:
+                    log(f"Auto subtitle prepare notice: {se}", level="debug")
+
+            context["subtitles"] = sub_list
+            return playable_url, context, sub_list
+
+        use_progress = (Config.torrent_engine() != "Elementum") or bool(
+            isinstance(stream, dict) and stream.get("_debrid_cached")
+        )
+        if use_progress:
+            import threading
+            from resources.lib.ui_async import CANCELLED, ProgressReporter, run_cancellable
+
+            cancel_evt = threading.Event()
+            reporter = ProgressReporter(8, "Conectando con el motor de reproduccion...")
+
+            def _prepare_worker():
+                p_url = _resolve_with_callbacks(
+                    on_progress=reporter.set,
+                    cancel_event=cancel_evt,
+                )
+                if not p_url or cancel_evt.is_set():
+                    return p_url, None, []
+                return _prepare_metadata_and_subs(p_url, on_progress=reporter.set)
+
+            prep_result = run_cancellable(
+                _prepare_worker,
+                heading=clean_text(title or "Preparando reproduccion"),
+                message="Conectando con el motor...",
+                reporter=reporter,
+                cancel_event=cancel_evt,
+            )
+            if prep_result is CANCELLED:
+                log("Playback preparation cancelled by user", level="info")
+                router.cache.delete("_is_launching_playback")
+                router.cache.delete("_chosen_resume_pos")
+                router.cache.delete("_chosen_resume_id")
+                return False
+            playable_url, context, sub_list = prep_result
+        else:
+            playable_url = _resolve_with_callbacks()
+            if playable_url:
+                playable_url, context, sub_list = _prepare_metadata_and_subs(playable_url)
+            else:
+                context, sub_list = None, []
+
+        if not playable_url or context is None:
             log("Playback launch aborted (stream resolution returned None or cancelled)", level="info")
             router.cache.delete("_is_launching_playback")
             router.cache.delete("_chosen_resume_pos")
             router.cache.delete("_chosen_resume_id")
-            return
+            last_res = getattr(router.resolver, "last_result", None)
+            if (
+                last_res is not None
+                and not getattr(last_res, "cancelled_by_user", False)
+                and getattr(last_res, "error", "")
+            ):
+                ui.show_notification(sanitize_user_error(None, last_res.error), time=3000)
+            return False
 
-        context = _enrich_playback_metadata(router, imdb_id, media_type, title, stream)
         season = context.get("season", "")
         episode = context.get("episode", "")
         show_title = context.get("series_title", "")
-
-        try:
-            base_imdb = imdb_id.split(":")[0] if ":" in imdb_id else imdb_id
-            router.cache.add_history(base_imdb, media_type, title, context.get("poster", ""))
-        except Exception:
-            pass
-
-        sub_list = []
-        local_custom_sub = router.cache.get(f"selected_sub_{imdb_id}")
-        if local_custom_sub and os.path.exists(local_custom_sub):
-            sub_list.append(local_custom_sub)
-        context["subtitles"] = sub_list
 
         router.cache.set("_playback_context", context, ttl=7200)
         router.cache.set("_last_played_url", playable_url, ttl=7200)
@@ -525,6 +615,7 @@ def launch_stream(router, stream, imdb_id, media_type, title):
             xbmc.executebuiltin(f'PlayMedia("{playable_url}")')
         else:
             xbmc.Player().play(playable_url, li)
+        return True
     except Exception:
         router.cache.delete("_is_launching_playback")
         router.cache.delete("_chosen_resume_pos")

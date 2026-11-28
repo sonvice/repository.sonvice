@@ -66,7 +66,7 @@ class MediaCore:
         3. Normalizes, deduplicates, and ranks streams according to user preferences.
         4. Caches and returns final list.
         """
-        cache_key = f"mediacore:streams:{item.media_type}:{item.imdb_id or item.tmdb_id}:{item.season}:{item.episode}"
+        cache_key = f"mediacore:streams:v3:{item.media_type}:{item.imdb_id or item.tmdb_id}:{item.season}:{item.episode}"
         if Config.cache_enabled():
             cached = self.cache.get(cache_key)
             if cached and isinstance(cached, list):
@@ -105,17 +105,29 @@ class MediaCore:
         release: StreamRelease,
         confirm_p2p: Optional[Callable[[], bool]] = None,
         notify_fn: Optional[Callable[[str], None]] = None,
+        on_progress: Optional[Callable[[int, str], None]] = None,
+        cancel_event=None,
     ) -> PlaybackResult:
         """
         Resolves stream release into a playable Kodi URL using the prioritized
-        playback pipeline (TorrServer -> Real-Debrid / Multi-Debrid -> Elementum).
+        playback pipeline (Motor Integrado -> TorrServer -> Real-Debrid -> Elementum).
         """
         log(f"MediaCore resolving playback for: {release.title} ({release.source_name})", level="info")
-        return self.playback.resolve(release, confirm_p2p=confirm_p2p, notify_fn=notify_fn)
+        return self.playback.resolve(
+            release,
+            confirm_p2p=confirm_p2p,
+            notify_fn=notify_fn,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
 
     def check_engines_health(self) -> Dict[str, Any]:
         """Returns the real-time status of all engines for the UI status manager."""
         return {
+            "integrado": {
+                "alive": self.playback.embedded.is_alive(timeout=0.8),
+                "url": self.playback.embedded.base_url,
+            },
             "torrserver": {
                 "alive": self.playback.torrserver.is_alive(timeout=0.8),
                 "host": self.playback.torrserver.host,

@@ -84,27 +84,38 @@ class TMDBClient:
 
         return {}
 
-    def _fetch_url(self, url):
+    def _fetch_url(self, url, timeout=None):
         headers = {"User-Agent": "plugin.video.stremio4kodi", "Accept": "application/json"}
+        total_timeout = max(2.0, float(timeout or Config.stremio_timeout()))
+        deadline = time.monotonic() + total_timeout
+        max_bytes = 8 * 1024 * 1024
+
         # 1. urllib.request
         try:
             import urllib.request, json
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=Config.stremio_timeout()) as resp:
-                raw = resp.read().decode("utf-8")
+            with urllib.request.urlopen(req, timeout=total_timeout) as resp:
+                raw_bytes = resp.read(max_bytes + 1)
+                if len(raw_bytes) > max_bytes:
+                    raise ValueError("TMDB response exceeded 8 MiB cap")
+                raw = raw_bytes.decode("utf-8", errors="replace")
             data = json.loads(raw)
             if data and isinstance(data, dict) and (data.get("results") or data.get("id") or data.get("genres") or data.get("episodes")):
                 return data
         except Exception as e:
             log(f"TMDB urllib fetch debug [{safe_url_for_log(url)}]: {type(e).__name__}", level="debug")
 
-        # 2. requests
+        rem = deadline - time.monotonic()
+        if rem < 1.5:
+            return None
+
+        # 2. requests (only if budget remains)
         try:
             import requests
             resp = requests.get(
                 url,
                 headers=headers,
-                timeout=(Config.stremio_timeout(), Config.stremio_timeout() + 5),
+                timeout=(min(4.0, rem), rem),
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -113,19 +124,24 @@ class TMDBClient:
         except Exception as e:
             log(f"TMDB requests fetch debug [{safe_url_for_log(url)}]: {type(e).__name__}", level="debug")
 
-        # 3. curl
+        rem = deadline - time.monotonic()
+        if rem < 1.5:
+            return None
+
+        # 3. curl (only if budget remains)
         try:
             import subprocess, json
+            max_t = max(2, int(round(rem)))
             cmd = [
                 "curl", "-sL",
-                "--connect-timeout", str(Config.stremio_timeout()),
-                "--max-time", str(Config.stremio_timeout() + 5),
+                "--connect-timeout", str(min(3, max_t)),
+                "--max-time", str(max_t),
                 "-H", "User-Agent: plugin.video.stremio4kodi",
                 "-H", "Accept: application/json",
                 url
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=Config.stremio_timeout() + 10)
-            if res.returncode == 0 and res.stdout.strip():
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=max_t + 1)
+            if res.returncode == 0 and res.stdout.strip() and len(res.stdout) <= max_bytes:
                 data = json.loads(res.stdout)
                 if data and isinstance(data, dict) and (data.get("results") or data.get("id") or data.get("genres") or data.get("episodes")):
                     return data

@@ -7,8 +7,15 @@ from resources.lib.config import Config
 
 
 def manage_engines(router):
-    """Displays engine status and allows user to install/repair Elementum and Horus."""
+    """Displays engine status and puts Motor Integrado first (zero-Elementum option)."""
     from resources.lib import dependencies
+    from resources.lib.engine import get_supervisor, install_dir, installed_tag, resolve_binary, resolve_library
+
+    profile_dir, _ = Config.embedded_engine_dirs()
+    dest_dir = install_dir(profile_dir, Config.ADDON_ID)
+    emb_installed = bool(resolve_binary(dest_dir) or resolve_library(dest_dir))
+    emb_alive = router.resolver.is_engine_alive("Integrado")
+    emb_tag = installed_tag(dest_dir) or ""
 
     el_installed = dependencies.is_elementum_installed()
     ho_installed = dependencies.is_horus_installed()
@@ -18,11 +25,19 @@ def manage_engines(router):
 
     items = []
 
+    if emb_alive:
+        ver_str = f" {emb_tag}" if emb_tag else ""
+        items.append((f"Motor Integrado{ver_str}: [COLOR lime][Activo (Plug & Play)][/COLOR] — Reparar / Reinstalar", "install_embedded", "DefaultNetwork.png"))
+    elif emb_installed:
+        items.append(("Motor Integrado: [COLOR yellow][Instalado (En reposo)][/COLOR] — Iniciar / Reparar", "install_embedded", "DefaultNetwork.png"))
+    else:
+        items.append(("Motor Integrado: [COLOR cyan][Listo para Auto-descargar][/COLOR] — Instalar ahora", "install_embedded", "DefaultNetwork.png"))
+
     if el_installed:
         status = "[COLOR lime][Instalado y Activo][/COLOR]" if el_alive else "[COLOR yellow][Instalado (Inactivo)][/COLOR]"
-        items.append((f"Elementum: {status} — Reinstalar / Reparar", "install_elementum", "DefaultAddonProgram.png"))
+        items.append((f"Elementum (Opcional): {status} — Reinstalar / Reparar", "install_elementum", "DefaultAddonProgram.png"))
     else:
-        items.append(("Elementum: [COLOR red][No Instalado][/COLOR] — Click para Instalar", "install_elementum", "DefaultAddonProgram.png"))
+        items.append(("Elementum (Opcional): [COLOR gray][No Instalado][/COLOR] — Instalar manualmente", "install_elementum", "DefaultAddonProgram.png"))
 
     if ho_installed:
         items.append(("Horus (AceStream): [COLOR lime][Instalado][/COLOR] — Reinstalar / Actualizar", "install_horus", "DefaultAddonProgram.png"))
@@ -60,6 +75,47 @@ def manage_engines(router):
             icon=icon,
         )
     ui.end_directory(router.handle, content_type="", cache_to_disc=False)
+
+
+def install_embedded_route(router):
+    import xbmcgui
+    from resources.lib.engine import get_supervisor
+
+    profile_dir, cache_root = Config.embedded_engine_dirs()
+    dlg = xbmcgui.DialogProgress()
+    dlg.create("Motor Integrado", "Preparando e iniciando motor local...")
+
+    def _on_prog(done, total):
+        if dlg.iscanceled():
+            raise RuntimeError("Cancelado por el usuario")
+        pct = min(99, max(5, int((done * 100) / total))) if total else 45
+        dlg.update(pct, f"Descargando Motor Integrado ({done // 1024} KB)...")
+
+    ok = False
+    try:
+        sup = get_supervisor()
+        ok = sup.ensure_running(
+            profile_dir=profile_dir,
+            cache_root=cache_root,
+            addon_id=Config.ADDON_ID,
+            server_url=Config.embedded_engine_url(),
+            download_if_missing=True,
+            memory_cache_mb=Config.embedded_cache_mb(),
+            progress_cb=_on_prog,
+        )
+    finally:
+        try:
+            dlg.close()
+        except Exception:
+            pass
+
+    if ok:
+        ui.show_notification("Motor Integrado activo y listo.")
+    else:
+        err = get_supervisor().last_error or "No se pudo iniciar Motor Integrado"
+        ui.show_notification(err, icon=xbmcgui.NOTIFICATION_WARNING)
+    compat.wait_for_abort(0.4)
+    xbmc.executebuiltin("Container.Refresh")
 
 
 def install_elementum_route(router):

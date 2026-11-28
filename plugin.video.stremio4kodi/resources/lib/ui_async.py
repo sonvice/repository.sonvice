@@ -39,11 +39,12 @@ class ProgressReporter:
             return self._percent, self._message
 
 
-def run_cancellable(func, heading, message="", poll_interval=0.1, reporter=None):
+def run_cancellable(func, heading, message="", poll_interval=0.1, reporter=None, cancel_event=None):
     """Run ``func()`` in a daemon thread with a cancellable, strictly monotonic DialogProgress.
 
     Uses a smooth asymptotic curve combined with optional ``ProgressReporter`` updates so
     the progress bar never jumps backward or loops repeatedly, reaching 100% only on finish.
+    If ``cancel_event`` is provided, sets it immediately when the user cancels.
     Returns ``CANCELLED`` if cancelled/aborted, re-raises worker exceptions, or returns result.
     """
     done = threading.Event()
@@ -71,6 +72,8 @@ def run_cancellable(func, heading, message="", poll_interval=0.1, reporter=None)
     try:
         while not done.is_set():
             if compat.abort_requested() or dlg.iscanceled():
+                if cancel_event is not None:
+                    cancel_event.set()
                 return CANCELLED
             elapsed = time.monotonic() - start_ts
             # Smooth asymptotic curve 5% -> 90% (~4.5s half-life) that never rewinds
@@ -82,6 +85,8 @@ def run_cancellable(func, heading, message="", poll_interval=0.1, reporter=None)
             if done.wait(timeout=poll_interval):
                 break
             if compat.abort_requested():
+                if cancel_event is not None:
+                    cancel_event.set()
                 return CANCELLED
         _, final_msg = tracker.snapshot()
         dlg.update(100, final_msg or base_msg)

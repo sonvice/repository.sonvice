@@ -89,14 +89,22 @@ class TorrServerProvider(BasePlaybackProvider):
         """TorrServer handles any torrent (magnet, infoHash, or .torrent link)."""
         return release.is_torrent
 
-    def resolve(self, release: StreamRelease) -> PlaybackResult:
+    def resolve(self, release: StreamRelease, on_progress=None, cancel_event=None) -> PlaybackResult:
         """
         Resolves torrent stream via TorrServer MatriX HTTP streaming endpoint.
         Returns PlaybackResult with playable HTTP URL.
         """
+        def _prog(pct, msg):
+            if on_progress is not None:
+                try:
+                    on_progress(pct, msg)
+                except Exception:
+                    pass
+
         h = self.host
         p = self.port
 
+        _prog(15, f"Conectando con TorrServer ({h}:{p})...")
         # Fast pre-flight check (< 0.8s)
         if not self.is_alive(timeout=0.8):
             log(f"TorrServer at {h}:{p} is unreachable or offline", level="info")
@@ -161,12 +169,18 @@ class TorrServerProvider(BasePlaybackProvider):
 
         best_id = None
         chosen_filename = None
+        extra_meta = getattr(release, "extra", {}) or {}
+        req_season = extra_meta.get("season")
+        req_episode = extra_meta.get("episode")
 
-        # File check from TorrServer (up to 8 attempts x 250ms, breaks as soon as metadata is ready)
+        # File check from TorrServer (up to 32 attempts x 250ms = 8s max, breaks immediately once ready)
         if info_hash:
+            _prog(45, "Obteniendo archivos desde TorrServer...")
             get_payload = json.dumps({"action": "get", "hash": info_hash}).encode("utf-8")
             import time
-            for _ in range(8):
+            for _ in range(32):
+                if cancel_event is not None and cancel_event.is_set():
+                    return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
                 try:
                     req = urllib.request.Request(f"{base_api_url}/torrents", data=get_payload, headers=headers)
                     with urllib.request.urlopen(req, timeout=1.0) as resp:
@@ -176,13 +190,25 @@ class TorrServerProvider(BasePlaybackProvider):
                             if file_idx is not None and isinstance(file_idx, int) and 0 <= file_idx < len(file_stats):
                                 best_id = file_stats[file_idx].get("id")
                                 chosen_filename = file_stats[file_idx].get("path", "").replace("\\", "/").split("/")[-1]
-                            elif file_idx is None:
+                            else:
                                 video_exts = (".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts")
                                 v_files = [f for f in file_stats if any(f.get("path", "").lower().endswith(ext) for ext in video_exts)]
                                 pool = v_files if v_files else file_stats
-                                largest = max(pool, key=lambda x: x.get("length", 0))
-                                best_id = largest.get("id")
-                                chosen_filename = largest.get("path", "").replace("\\", "/").split("/")[-1]
+                                target_file = None
+                                if req_season and req_episode and str(req_season).isdigit() and str(req_episode).isdigit():
+                                    s_num = int(req_season)
+                                    e_num = int(req_episode)
+                                    ep_pat = re.compile(
+                                        rf"(?:s0*{s_num}\s*e0*{e_num}\b|\b0*{s_num}x0*{e_num}\b)",
+                                        re.I,
+                                    )
+                                    ep_matches = [f for f in pool if ep_pat.search(f.get("path", ""))]
+                                    if ep_matches:
+                                        target_file = max(ep_matches, key=lambda x: x.get("length", 0))
+                                if target_file is None:
+                                    target_file = max(pool, key=lambda x: x.get("length", 0))
+                                best_id = target_file.get("id")
+                                chosen_filename = target_file.get("path", "").replace("\\", "/").split("/")[-1]
                             break
                 except Exception:
                     pass

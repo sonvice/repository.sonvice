@@ -205,22 +205,29 @@ class StreamRelease:
             parsed = urllib.parse.urlsplit(first_line)
             qs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
             clean_params = []
-            has_trackers = False
+            seen_tr = set()
             for k, v in qs:
-                if k == "tr":
-                    has_trackers = True
                 clean_v = re.sub(r'[\r\n\t]+', ' ', v.split("\r")[0].split("\n")[0]).strip()
+                if k == "tr":
+                    low_v = clean_v.lower()
+                    if not clean_v or low_v in seen_tr:
+                        continue
+                    seen_tr.add(low_v)
                 clean_params.append((k, clean_v))
 
-            if not has_trackers:
-                for tr in [
-                    "udp://tracker.opentrackr.org:1337/announce",
-                    "udp://open.stealth.si:80/announce",
-                    "udp://tracker.torrent.eu.org:451/announce",
-                    "udp://explodie.org:6969/announce",
-                    "udp://tracker.openbittorrent.com:6969/announce",
-                ]:
+            for tr in [
+                "udp://tracker.opentrackr.org:1337/announce",
+                "udp://open.stealth.si:80/announce",
+                "udp://tracker.torrent.eu.org:451/announce",
+                "udp://explodie.org:6969/announce",
+                "udp://tracker.openbittorrent.com:6969/announce",
+                "https://tracker.tamersunion.org:443/announce",
+            ]:
+                if len(seen_tr) >= 10:
+                    break
+                if tr.lower() not in seen_tr:
                     clean_params.append(("tr", tr))
+                    seen_tr.add(tr.lower())
 
             encoded_query = urllib.parse.urlencode(clean_params, quote_via=urllib.parse.quote, safe=":")
             return f"magnet:?{encoded_query}"
@@ -293,6 +300,8 @@ class PlaybackResult:
         media_type: str = "video",
         fallback_notice: str = "",
         blocked_by_policy: bool = False,
+        cancelled_by_user: bool = False,
+        stalled: bool = False,
     ):
         self.success = bool(success)
         if url and url.startswith("magnet:?"):
@@ -308,6 +317,8 @@ class PlaybackResult:
         self.media_type = media_type
         self.fallback_notice = fallback_notice
         self.blocked_by_policy = bool(blocked_by_policy)
+        self.cancelled_by_user = bool(cancelled_by_user)
+        self.stalled = bool(stalled)
 
     def __bool__(self) -> bool:
         return self.success and bool(self.url)

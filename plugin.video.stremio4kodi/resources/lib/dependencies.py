@@ -79,10 +79,16 @@ def ensure_elementum_config():
             required_settings = {
                 "download_storage": "0",  # File storage
                 "download_path": formatted_path,
+                "keep_downloading": keep_val,  # 0: Continue download, 2: Stop without asking
                 "keep_files_playing": keep_val,  # 0: Keep files, 2: Delete on stop
                 "keep_files_finished": keep_val,  # 0: Keep files, 2: Delete when finished
                 "download_file_strategy": "0",  # Fast allocation
                 "startup_delay": "0",
+                "auto_kodi_buffer_size": "false",
+                "buffer_size": "25",  # Avoid 200 MB pre-buffer stalls before playback starts
+                "buffer_timeout": "30",
+                "magnet_resolve_timeout": "25",
+                "autoload_torrents_paused": "false",
             }
         else:
             downloads_dir = xbmcvfs.translatePath("special://temp/elementum_downloads")
@@ -92,10 +98,17 @@ def ensure_elementum_config():
             required_settings = {
                 "download_storage": "0",  # File storage avoids memory piece allocation deadlock
                 "download_path": "special://temp/elementum_downloads/",
+                "keep_downloading": "2",  # Stop torrent silently on playback stop (no 'Keep downloading?' popup)
                 "keep_files_playing": "2",  # Auto-delete chunks on stop
                 "keep_files_finished": "2",  # Auto-delete when finished
                 "download_file_strategy": "0",  # Fast allocation
                 "startup_delay": "0",
+                "auto_kodi_buffer_size": "false",
+                "buffer_size": "25",  # Avoid 200 MB pre-buffer stalls before playback starts
+                "buffer_timeout": "30",
+                "magnet_resolve_timeout": "25",
+                "autoload_torrents": "false",
+                "autoload_torrents_paused": "false",
             }
 
         settings_path = os.path.join(profile_dir, "settings.xml")
@@ -131,6 +144,55 @@ def ensure_elementum_config():
             log("Configured Elementum settings to avoid memory deadlock (file storage enabled)", level="info")
     except Exception as e:
         log(f"Notice ensuring Elementum settings: {e}", level="debug")
+
+
+def cleanup_elementum_fastresume(target_hash: str = "", max_age_seconds: int = 86400) -> int:
+    """
+    Removes stale Elementum .fastresume / metadata files in streaming mode so
+    libtorrent never restores a previous 'paused=1' state or giant piece bitmap.
+    Skipped when Config.download_playback_enabled() is active.
+    """
+    if Config.download_playback_enabled():
+        return 0
+    removed = 0
+    try:
+        import time
+        torrents_dir = xbmcvfs.translatePath("special://temp/elementum_torrents")
+        if not os.path.exists(torrents_dir):
+            return 0
+        norm_hash = (target_hash or "").strip().lower()
+        now = time.time()
+        for entry in os.listdir(torrents_dir):
+            lower = entry.lower()
+            full_p = os.path.join(torrents_dir, entry)
+            if not os.path.isfile(full_p):
+                continue
+            matches_target = bool(
+                norm_hash
+                and (
+                    lower == f"{norm_hash}.fastresume"
+                    or lower == f"{norm_hash}.torrent"
+                    or lower == f".{norm_hash}.file"
+                    or lower == f".{norm_hash}.memory"
+                )
+            )
+            is_old_fastresume = False
+            if not matches_target and (lower.endswith(".fastresume") or lower.endswith(".torrent")):
+                try:
+                    is_old_fastresume = (now - os.path.getmtime(full_p)) > max_age_seconds
+                except OSError:
+                    is_old_fastresume = False
+            if matches_target or is_old_fastresume:
+                try:
+                    os.remove(full_p)
+                    removed += 1
+                except OSError:
+                    pass
+        if removed:
+            log(f"Cleaned {removed} stale Elementum fastresume/torrent file(s)", level="info")
+    except Exception as e:
+        log(f"Notice cleaning Elementum fastresume files: {e}", level="debug")
+    return removed
 
 
 def ensure_elementum_storage_space(required_bytes: int = 0) -> bool:
@@ -719,11 +781,10 @@ def check_engines_prompt():
         cache.set("_dep_engines_prompted", True, ttl=86400 * 30)
         return
 
-    # If TorrServer or Debrid is already configured and elementum is missing, user might not need Elementum
+    # Integrado, TorrServer, or Debrid handles torrents cleanly without Elementum
     debrid_configured = Config.debrid_configured()
-    torr_configured = (Config.torrent_engine() == "TorrServer")
-
-    if has_elementum and (torr_configured or debrid_configured):
+    engine = Config.torrent_engine()
+    if engine == "Integrado" or engine == "TorrServer" or debrid_configured:
         cache.set("_dep_engines_prompted", True, ttl=86400 * 30)
         return
 

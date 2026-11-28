@@ -96,6 +96,7 @@ _ROUTE_MAP = {
     "vpn_toggle": ("resources.lib.routes.acestream", "vpn_toggle"),
     # Engines
     "manage_engines": ("resources.lib.routes.engines", "manage_engines"),
+    "install_embedded": ("resources.lib.routes.engines", "install_embedded_route"),
     "install_elementum": ("resources.lib.routes.engines", "install_elementum_route"),
     "install_horus": ("resources.lib.routes.engines", "install_horus_route"),
     "install_both_engines": ("resources.lib.routes.engines", "install_both_engines_route"),
