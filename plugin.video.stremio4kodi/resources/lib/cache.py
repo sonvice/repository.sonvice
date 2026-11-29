@@ -14,6 +14,8 @@ from resources.lib.config import Config
 from resources.lib.logger import log
 
 _local = threading.local()
+_schema_lock = threading.Lock()
+_initialized_db_tokens = set()
 
 
 class CacheDB:
@@ -114,17 +116,33 @@ class CacheDB:
             CREATE INDEX IF NOT EXISTS idx_history_watched ON history(watched_at);
             CREATE INDEX IF NOT EXISTS idx_resume_updated ON resume(updated_at);
             CREATE INDEX IF NOT EXISTS idx_search_history_updated ON search_history(updated_at);
-            DELETE FROM cache WHERE value = '{}' OR value = '[]' OR value LIKE '%"results": []%' OR value LIKE '%"metas": []%';
         """)
         conn.commit()
 
-    def _ensure_tables(self):
+    def _db_file_token(self):
         try:
-            self._create_schema(self._conn())
-        except sqlite3.DatabaseError as e:
-            log(f"CacheDB database error ({e}), recovering...", level="warning")
-            self._recover_corrupt_db()
-            self._create_schema(self._conn())
+            st = os.stat(self.db_path)
+            return (os.path.abspath(self.db_path), st.st_ino, st.st_dev)
+        except OSError:
+            return None
+
+    def _ensure_tables(self):
+        token = self._db_file_token()
+        if token is not None and token in _initialized_db_tokens:
+            return
+        with _schema_lock:
+            token = self._db_file_token()
+            if token is not None and token in _initialized_db_tokens:
+                return
+            try:
+                self._create_schema(self._conn())
+            except sqlite3.DatabaseError as e:
+                log(f"CacheDB database error ({e}), recovering...", level="warning")
+                self._recover_corrupt_db()
+                self._create_schema(self._conn())
+            new_tok = self._db_file_token()
+            if new_tok is not None:
+                _initialized_db_tokens.add(new_tok)
 
     @staticmethod
     def _is_empty_payload(val):
@@ -176,14 +194,6 @@ class CacheDB:
         try:
             conn = self._conn()
             conn.execute("DELETE FROM cache WHERE key = ?", (key,))
-            conn.commit()
-        except Exception:
-            pass
-
-    def delete_prefix(self, prefix):
-        try:
-            conn = self._conn()
-            conn.execute("DELETE FROM cache WHERE key LIKE ?", (f"{prefix}%",))
             conn.commit()
         except Exception:
             pass
@@ -347,6 +357,7 @@ class CacheDB:
         try:
             conn = self._conn()
             conn.execute("DELETE FROM resume WHERE content_id = ?", (content_id,))
+            conn.execute("DELETE FROM cache WHERE key = ?", (f"resume_stream:{content_id}",))
             conn.commit()
         except Exception:
             pass
@@ -354,6 +365,7 @@ class CacheDB:
     def clear_resume(self):
         conn = self._conn()
         conn.execute("DELETE FROM resume")
+        conn.execute("DELETE FROM cache WHERE key LIKE 'resume_stream:%'")
         conn.commit()
 
     def delete_prefix(self, prefix):

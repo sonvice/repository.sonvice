@@ -119,6 +119,7 @@ class Env:
         self.ok_dialogs = []
         self.yesno_dialogs = []
         self.select_dialogs = []
+        self.select_preselects = []
         self.directory_items = []
         self.end_directory_calls = []
         self.resolved_urls = []
@@ -210,8 +211,9 @@ def _make_modules(env):
             env.yesno_dialogs.append((heading, message))
             return env.yesno_choice
 
-        def select(self, heading, options):
+        def select(self, heading, options, autoclose=0, preselect=-1, useDetails=False, **kwargs):
             env.select_dialogs.append((heading, list(options)))
+            env.select_preselects.append(preselect)
             if env.select_choices is not None and env.select_choices:
                 return env.select_choices.pop(0)
             return env.select_choice

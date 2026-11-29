@@ -88,7 +88,7 @@ def tools_menu(router):
         ("Buscar desde el Movil (QR)", "search_qr", "DefaultAddonsSearch.png", False),
         ("Buscar en DHT (Torrents directos)", "dht_search", "DefaultNetwork.png", True),
         ("Pegar Magnet/Torrent", "manual_torrent", "DefaultNetwork.png", False),
-        ("Gestor de Motores (Elementum / AceStream)", "manage_engines", "DefaultAddonProgram.png", True),
+        ("Motores de Reproduccion (Integrado / TorrServer / Debrid)", "manage_engines", "DefaultAddonProgram.png", True),
     ]
 
     if is_vpn_supported():
@@ -129,20 +129,122 @@ def continue_watching(router):
     for item in items:
         pct = int(item["percent"])
         title = item["title"]
-        label = f"{title} [COLOR yellow][{pct}%][/COLOR]"
+        content_id = item["content_id"]
+        mt = item["media_type"]
+        poster = item.get("poster", "")
+        series_imdb = item.get("imdb_id") or (content_id.split(":")[0] if content_id else "")
+        season = item.get("season") or ""
+        episode = item.get("episode") or ""
+
+        pos_int = int(float(item.get("position") or 0))
+        m, s = divmod(pos_int, 60)
+        h, m = divmod(m, 60)
+        time_str = f"{h:d}:{m:02d}:{s:02d}" if h > 0 else f"{m:d}:{s:02d}"
+        label = f"{title} [COLOR yellow][{pct}% - {time_str}][/COLOR]"
+
+        base_params = {
+            "imdb_id": content_id,
+            "media_type": mt,
+            "title": title,
+        }
+        if str(season) and str(season) != "0":
+            base_params["season"] = str(season)
+        if str(episode) and str(episode) != "0":
+            base_params["episode"] = str(episode)
+
+        pick_url = ui.build_url(
+            router.base_url,
+            action="streams",
+            skip_resume_prompt="true",
+            **base_params,
+        )
+        restart_url = ui.build_url(
+            router.base_url,
+            action="resume_play",
+            from_start="true",
+            **base_params,
+        )
+        rm_url = ui.build_url(
+            router.base_url,
+            action="remove_continue_watching",
+            content_id=content_id,
+            title=title,
+        )
+        ctx = [
+            ("Elegir otra fuente (Streams)", f"RunPlugin({pick_url})"),
+            ("Empezar desde el principio", f"RunPlugin({restart_url})"),
+        ]
+        if mt == "series" and series_imdb:
+            seasons_act = "tmdb_seasons" if Config.tmdb_enabled() else "seasons"
+            seasons_url = ui.build_url(
+                router.base_url,
+                action=seasons_act,
+                imdb_id=series_imdb,
+                media_type="series",
+                title=title.split(" - ")[0].split(" S0")[0].strip() or title,
+            )
+            ctx.append(("Ver Temporadas", f"Container.Update({seasons_url})"))
+        ctx.append(("Quitar de Seguir viendo", f"RunPlugin({rm_url})"))
 
         ui.add_directory_item(
             handle=router.handle,
             label=label,
-            action="streams",
+            action="resume_play",
             base_url=router.base_url,
-            poster=item.get("poster", ""),
-            imdb_id=item["content_id"],
-            media_type=item["media_type"],
-            title=title,
+            poster=poster,
+            context_menu=ctx,
+            **base_params,
         )
 
-    ui.end_directory(router.handle, content_type="videos")
+    ui.end_directory(router.handle, content_type="videos", cache_to_disc=False)
+
+
+def resume_play(router):
+    """1-click smart resume from Continue Watching with automatic fallback to stream picker."""
+    from resources.lib.routes.common import launch_stream
+    from resources.lib.routes.streams import streams
+
+    content_id = router.params.get("imdb_id", "")
+    media_type = router.params.get("media_type", "movie")
+    title = router.params.get("title", "")
+    from_start = router.params.get("from_start") == "true"
+
+    resume_data = router.cache.get_resume(content_id) if content_id else None
+    forced_pos = 0.0 if from_start else (float(resume_data["position"]) if resume_data and resume_data.get("position") else None)
+
+    saved_stream = router.cache.get(f"resume_stream:{content_id}") if content_id else None
+    if isinstance(saved_stream, dict) and (saved_stream.get("infoHash") or saved_stream.get("url")):
+        ui.end_directory(router.handle, succeeded=False)
+        launched = launch_stream(
+            router,
+            dict(saved_stream),
+            content_id,
+            media_type,
+            title,
+            skip_resume_prompt=True,
+            forced_pos=forced_pos,
+        )
+        if launched:
+            return
+        last_res = getattr(router.resolver, "last_result", None)
+        if last_res is not None and getattr(last_res, "cancelled_by_user", False):
+            return
+        ui.show_notification("Fuente anterior no disponible. Elige otra fuente...")
+
+    router.params["skip_resume_prompt"] = "true"
+    if forced_pos is not None:
+        router.params["forced_pos"] = str(forced_pos)
+    return streams(router)
+
+
+def remove_continue_watching(router):
+    content_id = router.params.get("content_id") or router.params.get("imdb_id", "")
+    title = router.params.get("title", "")
+    if content_id:
+        router.cache.remove_resume(content_id)
+        msg = f"Quitado de Seguir viendo: {title}" if title else "Quitado de Seguir viendo."
+        ui.show_notification(msg)
+    xbmc.executebuiltin("Container.Refresh")
 
 
 def favorites(router):
@@ -163,19 +265,6 @@ def favorites(router):
         tmdb_id = ""
         if imdb_id.startswith("tmdb:"):
             tmdb_id = imdb_id.split("tmdb:")[1]
-            try:
-                ext_id = router.tmdb.get_external_ids("tv" if mt == "series" else "movie", tmdb_id)
-                if ext_id and ext_id.startswith("tt"):
-                    imdb_id = ext_id
-            except Exception as e:
-                log(f"TMDB favorite resolve error: {e}", level="debug")
-        elif imdb_id.startswith("tt") and Config.tmdb_enabled():
-            try:
-                found_id, _ = router.tmdb.find_by_imdb_id(imdb_id)
-                if found_id:
-                    tmdb_id = found_id
-            except Exception as e:
-                log(f"TMDB favorite resolve error: {e}", level="debug")
 
         if mt == "series":
             click = "tmdb_seasons" if (tmdb_id or Config.tmdb_enabled()) else "seasons"

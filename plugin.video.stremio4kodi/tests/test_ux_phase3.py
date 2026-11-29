@@ -609,6 +609,154 @@ class TestPhase3UX(unittest.TestCase):
             finally:
                 urllib.request.urlopen = orig_urlopen
 
+    def test_rotten_tomatoes_caches_scores_and_negative_misses_without_typeerror(self):
+        import urllib.request
+
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.cache", "resources.lib.rottentomatoes"),
+            settings={"rt_enabled": "true", "cache_enabled": "true"},
+        ) as ctx:
+            orig_urlopen = urllib.request.urlopen
+            calls = []
+
+            class _FakeResp:
+                def __init__(self, body):
+                    self._raw = json.dumps(body).encode("utf-8")
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def read(self, _n=-1): return self._raw
+
+            def _fake_urlopen(req, timeout=1.0):
+                calls.append(req.full_url)
+                self.assertTrue(req.full_url.startswith("https://www.omdbapi.com/"))
+                if "tt0133093" in req.full_url:
+                    return _FakeResp({
+                        "Response": "True",
+                        "Ratings": [{"Source": "Rotten Tomatoes", "Value": "83%"}],
+                        "Metascore": "73",
+                        "Plot": "Neo discovers the Matrix.",
+                        "Awards": "Won 4 Oscars.",
+                    })
+                return _FakeResp({"Response": "False", "Error": "Movie not found!"})
+
+            try:
+                urllib.request.urlopen = _fake_urlopen
+                rt = ctx.rottentomatoes.RottenTomatoesClient()
+                items = [
+                    {"name": "The Matrix", "imdb_id": "tt0133093", "year": "1999"},
+                    {"name": "Unknown Indie", "imdb_id": "tt9999999", "year": "2025"},
+                ]
+                rt.enrich_items(items)
+                self.assertEqual(items[0].get("rt_score"), "83")
+                self.assertEqual(len(calls), 2)
+
+                # Second call must hit SQLite cache for BOTH positive and negative items (0 new HTTP calls)
+                calls.clear()
+                rt.enrich_items(items)
+                self.assertEqual(calls, [])
+                rt.cache.close()
+            finally:
+                urllib.request.urlopen = orig_urlopen
+
+    def test_favorites_renders_instantly_and_continue_watching_one_click_resume(self):
+        from resources.lib.mediacore.models import PlaybackResult
+
+        with install_kodi_stubs(
+            reload=(
+                "resources.lib.compat",
+                "resources.lib.config",
+                "resources.lib.cache",
+                "resources.lib.ui_async",
+                "resources.lib.ui",
+                "resources.lib.router",
+                "resources.lib.routes.common",
+                "resources.lib.routes.home",
+            ),
+            settings={
+                "tmdb_enabled": "true",
+                "resume_enabled": "true",
+                "subs_auto_download": "false",
+                "torrent_engine": "Integrado",
+            },
+        ) as ctx:
+            r = ctx.router.Router()
+            r.tmdb.find_by_imdb_id = lambda *_a: (_ for _ in ()).throw(AssertionError("favorites() must not call TMDB network"))
+            r.cache.add_favorite("tt0133093", "movie", "The Matrix", "1999", "https://img/m.jpg")
+            r.dispatch(["plugin://plugin.video.stremio4kodi/", "20", "?action=favorites"])
+            self.assertEqual(len(ctx.env.directory_items), 1)
+
+            # Save resume position + last stream via launch_stream, then verify 1-click resume_play
+            r.cache.save_resume("tt0133093", "movie", "The Matrix", "https://img/m.jpg", "tt0133093", 0, 0, 1200.0, 7200.0)
+            r.cache.set("resume_stream:tt0133093", {"title": "Matrix 1080p", "infoHash": "f" * 40}, ttl=3600)
+            r.resolver.resolve = lambda stream, on_progress=None, cancel_event=None: "http://127.0.0.1:11470/" + ("f" * 40) + "/0"
+
+            ctx.env.directory_items.clear()
+            r.dispatch(["plugin://plugin.video.stremio4kodi/", "21", "?action=continue_watching"])
+            self.assertEqual(len(ctx.env.directory_items), 1)
+            _h, cw_url, cw_li, _is_f = ctx.env.directory_items[0]
+            self.assertIn("action=resume_play", cw_url)
+            ctx_labels = [c[0] for c in cw_li.context_menu]
+            self.assertIn("Quitar de Seguir viendo", ctx_labels)
+            self.assertIn("Elegir otra fuente (Streams)", ctx_labels)
+
+            # Clicking resume_play launches stream directly at 1200s without opening select dialog
+            ctx.env.select_dialogs.clear()
+            ctx.env.played_urls.clear()
+            r.dispatch(["plugin://plugin.video.stremio4kodi/", "22", "?action=resume_play&imdb_id=tt0133093&media_type=movie&title=The%20Matrix"])
+            self.assertEqual(ctx.env.select_dialogs, [])
+            self.assertEqual(len(ctx.env.played_urls), 1)
+            self.assertEqual(r.cache.get("_chosen_resume_pos"), 1200.0)
+
+            # remove_continue_watching removes both resume row and saved stream
+            r.dispatch(["plugin://plugin.video.stremio4kodi/", "23", "?action=remove_continue_watching&content_id=tt0133093&title=The%20Matrix"])
+            self.assertIsNone(r.cache.get_resume("tt0133093"))
+            self.assertIsNone(r.cache.get("resume_stream:tt0133093"))
+            r.cache.close()
+
+    def test_stream_selector_preselects_first_stream_and_advances_after_dead_link(self):
+        from resources.lib.mediacore.models import PlaybackResult
+
+        with install_kodi_stubs(
+            reload=(
+                "resources.lib.compat",
+                "resources.lib.config",
+                "resources.lib.cache",
+                "resources.lib.ui_async",
+                "resources.lib.ui",
+                "resources.lib.router",
+                "resources.lib.routes.common",
+                "resources.lib.routes.streams",
+            ),
+            settings={
+                "reopen_streams_on_cancel": "true",
+                "resume_enabled": "false",
+                "subs_auto_download": "false",
+                "tmdb_enabled": "false",
+            },
+            # Pick index 1 (Stream #1, which stalls) -> then cancel (-1) on reopen
+            select_choices=[1, -1],
+        ) as ctx:
+            r = ctx.router.Router()
+            r.cache.set(
+                "streams_v3_tt0133093_movie",
+                [
+                    {"title": "Dead.1080p", "name": "Torrentio", "infoHash": "1" * 40},
+                    {"title": "Healthy.1080p", "name": "Torrentio", "infoHash": "2" * 40},
+                ],
+                ttl=3600,
+            )
+
+            def _stalled_resolve(s, on_progress=None, cancel_event=None):
+                r.resolver.last_result = PlaybackResult(success=False, provider="Integrado", error="0 B/s", stalled=True)
+                return None
+
+            r.resolver.resolve = _stalled_resolve
+            r.dispatch(["plugin://plugin.video.stremio4kodi/", "24", "?action=streams&imdb_id=tt0133093&media_type=movie&title=Matrix"])
+            # First dialog preselected index 1 (Stream #1); after Stream #1 stalled, second dialog preselected index 2 (Stream #2)
+            self.assertEqual(ctx.env.select_preselects[:2], [1, 2])
+            self.assertIn("[SIN RESPUESTA]", ctx.env.select_dialogs[1][1][1])
+            r.cache.close()
+
 
 if __name__ == "__main__":
     unittest.main()

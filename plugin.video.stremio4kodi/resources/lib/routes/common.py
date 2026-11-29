@@ -414,31 +414,42 @@ def _enrich_playback_metadata(router, imdb_id, media_type, title, stream):
     }
 
 
-def launch_stream(router, stream, imdb_id, media_type, title):
+def launch_stream(router, stream, imdb_id, media_type, title, skip_resume_prompt=False, forced_pos=None):
     chosen_pos = None
     saved_dur = 0.0
-    if Config.resume_enabled() and imdb_id:
+    if forced_pos is not None:
+        try:
+            chosen_pos = max(0.0, float(forced_pos))
+            resume_data = router.cache.get_resume(imdb_id) if imdb_id else None
+            if resume_data:
+                saved_dur = float(resume_data.get("duration", 0))
+        except Exception:
+            chosen_pos = 0.0
+    elif Config.resume_enabled() and imdb_id:
         try:
             resume_data = router.cache.get_resume(imdb_id)
             if resume_data and float(resume_data.get("position", 0)) > 15:
                 pos = float(resume_data["position"])
                 saved_dur = float(resume_data.get("duration", 0))
-                pos_int = int(pos)
-                m, s = divmod(pos_int, 60)
-                h, m = divmod(m, 60)
-                time_str = f"{h:d}:{m:02d}:{s:02d}" if h > 0 else f"{m:d}:{s:02d}"
-
-                opts = [
-                    f"Reanudar desde el minuto {time_str}",
-                    "Empezar desde el principio",
-                ]
-                choice = xbmcgui.Dialog().select("Reanudar reproducción", opts)
-                if choice == 0:
+                if skip_resume_prompt:
                     chosen_pos = pos
-                elif choice == 1:
-                    chosen_pos = 0.0
                 else:
-                    return
+                    pos_int = int(pos)
+                    m, s = divmod(pos_int, 60)
+                    h, m = divmod(m, 60)
+                    time_str = f"{h:d}:{m:02d}:{s:02d}" if h > 0 else f"{m:d}:{s:02d}"
+
+                    opts = [
+                        f"Reanudar desde el minuto {time_str}",
+                        "Empezar desde el principio",
+                    ]
+                    choice = xbmcgui.Dialog().select("Reanudar reproducción", opts)
+                    if choice == 0:
+                        chosen_pos = pos
+                    elif choice == 1:
+                        chosen_pos = 0.0
+                    else:
+                        return False
         except Exception as e:
             log(f"Resume prompt check error: {e}", level="debug")
 
@@ -569,6 +580,26 @@ def launch_stream(router, stream, imdb_id, media_type, title):
 
         router.cache.set("_playback_context", context, ttl=7200)
         router.cache.set("_last_played_url", playable_url, ttl=7200)
+        if imdb_id and isinstance(stream, dict):
+            compact_stream = {
+                k: stream[k]
+                for k in (
+                    "title",
+                    "name",
+                    "infoHash",
+                    "fileIdx",
+                    "url",
+                    "_season",
+                    "_episode",
+                    "_debrid_cached",
+                    "_debrid_provider",
+                    "seeds",
+                    "size",
+                )
+                if k in stream and stream[k] is not None
+            }
+            if compact_stream:
+                router.cache.set(f"resume_stream:{imdb_id}", compact_stream, ttl=86400 * 60)
 
         if Config.download_playback_enabled() and Config.download_playback_path():
             try:

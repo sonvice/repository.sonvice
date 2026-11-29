@@ -117,22 +117,52 @@ class TestMediaCore(unittest.TestCase):
         with install_kodi_stubs(
             reload=("resources.lib.compat", "resources.lib.config", "resources.lib.cache", "resources.lib.mediacore.playback.manager"),
             settings={"strict_debrid": "false", "torrent_engine": "TorrServer"},
+            cond_visibility={"System.AddonIsEnabled(plugin.video.elementum)": True},
         ) as ctx:
             from resources.lib.mediacore.models import PlaybackResult, StreamRelease
 
             db_path = os.path.join(ctx.env.profile_dir, "test_pm2.db")
             cache = ctx.cache.CacheDB(db_path=db_path)
             pm = ctx.manager.PlaybackManager(cache=cache)
+
+            # Step 1 of cascade: TorrServer offline -> boots Motor Integrado on-demand before touching Elementum
             pm.torrserver.resolve = lambda _r: PlaybackResult(success=False, provider="TorrServer", error="offline")
-            pm.elementum.resolve = lambda r: PlaybackResult(success=True, url="http://127.0.0.1:65220/files/test.mkv", provider="Elementum", title=r.title)
+            pm.embedded.resolve = lambda r: PlaybackResult(
+                success=True,
+                url="http://127.0.0.1:11470/" + ("4" * 40) + "/0",
+                provider="Integrado",
+                title=r.title,
+            )
+            pm.elementum.resolve = lambda _r: (_ for _ in ()).throw(AssertionError("Should not reach Elementum when Integrado succeeds"))
 
             notices = []
             rel = StreamRelease(title="Movie", info_hash="4" * 40)
+            res_emb = pm.resolve(rel, confirm_p2p=lambda: True, notify_fn=notices.append)
+            self.assertTrue(res_emb.success)
+            self.assertEqual(res_emb.provider, "Integrado")
+            self.assertIn("Integrado", res_emb.fallback_notice)
+
+            # Step 2 of cascade: TorrServer offline AND Integrado unavailable -> falls back to Elementum
+            notices.clear()
+            pm.embedded.resolve = lambda _r: PlaybackResult(success=False, provider="Integrado", error="unsupported")
+            pm.elementum.resolve = lambda r: PlaybackResult(
+                success=True,
+                url="http://127.0.0.1:65220/files/test.mkv",
+                provider="Elementum",
+                title=r.title,
+            )
             res = pm.resolve(rel, confirm_p2p=lambda: True, notify_fn=notices.append)
             self.assertTrue(res.success)
             self.assertEqual(res.provider, "Elementum")
             self.assertIn("Elementum", res.fallback_notice)
-            self.assertEqual(len(notices), 1)
+            self.assertEqual(len(notices), 2)
+
+            # Dead swarm (stalled=True) stops cleanly without cascading across engines
+            pm.embedded.resolve = lambda _r: PlaybackResult(success=False, provider="Integrado", error="0 B/s", stalled=True)
+            pm.elementum.resolve = lambda _r: (_ for _ in ()).throw(AssertionError("Dead swarm must not cascade to Elementum"))
+            res_dead = pm.resolve(rel, confirm_p2p=lambda: True)
+            self.assertFalse(res_dead.success)
+            self.assertTrue(res_dead.stalled)
             cache.close()
 
     def test_torznab_xml_parsing_with_mocked_http(self):

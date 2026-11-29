@@ -467,6 +467,21 @@ class TestEmbeddedEngine(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_platform_key_detects_32bit_userspace_on_64bit_aarch64_kernel(self):
+        from resources.lib.engine import binary
+
+        with patch("platform.system", return_value="Linux"), \
+             patch("platform.machine", return_value="aarch64"), \
+             patch.object(binary, "_is_android", return_value=False), \
+             patch.object(binary, "_is_32bit_userspace", return_value=True):
+            self.assertEqual(binary.platform_key(), ("Linux", "armv7"))
+
+        with patch("platform.system", return_value="Linux"), \
+             patch("platform.machine", return_value="aarch64"), \
+             patch.object(binary, "_is_android", return_value=False), \
+             patch.object(binary, "_is_32bit_userspace", return_value=False):
+            self.assertEqual(binary.platform_key(), ("Linux", "arm64"))
+
 
 if __name__ == "__main__":
     unittest.main()

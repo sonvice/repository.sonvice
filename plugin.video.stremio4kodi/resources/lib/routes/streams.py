@@ -295,9 +295,21 @@ def streams(router):
         ui.end_directory(router.handle, succeeded=False)
         return
 
+    skip_resume_prompt = router.params.get("skip_resume_prompt") == "true"
+    raw_forced_pos = router.params.get("forced_pos")
+    forced_pos = float(raw_forced_pos) if raw_forced_pos not in (None, "") else None
+
     if Config.torrent_autoplay() and stream_list:
         ui.end_directory(router.handle, succeeded=False)
-        launch_stream(router, stream_list[0], imdb_id, media_type, title)
+        launch_stream(
+            router,
+            stream_list[0],
+            imdb_id,
+            media_type,
+            title,
+            skip_resume_prompt=skip_resume_prompt,
+            forced_pos=forced_pos,
+        )
         return
 
     try:
@@ -306,6 +318,7 @@ def streams(router):
         filter_idx = 0
         only_debrid = False
         failed_hashes = set()
+        preferred_stream_idx = 0
 
         while not compat.abort_requested():
             lang_filter = filter_cycle[filter_idx % len(filter_cycle)]
@@ -316,18 +329,27 @@ def streams(router):
                 lang_filter=lang_filter,
                 only_debrid=only_debrid,
             )
-            labels = []
-            for s in visible_streams:
-                lbl = format_stream_label(s)
-                sh = str(s.get("infoHash") or s.get("info_hash") or "").lower()
-                if sh and sh in failed_hashes:
-                    lbl = f"[COLOR red][SIN RESPUESTA][/COLOR] {lbl}"
-                labels.append(lbl)
-
-            idx_lang = len(labels)
-            labels.append(
+            labels = [
                 f"[COLOR cyan]Filtro Idioma: {_format_filter_label(lang_filter)} (Pulsa -> {_format_filter_label(next_lang)})[/COLOR]"
-            )
+            ]
+            idx_lang = 0
+            idx_empty_reset = -1
+            stream_offset = 1
+
+            if visible_streams:
+                for s in visible_streams:
+                    lbl = format_stream_label(s)
+                    sh = str(s.get("infoHash") or s.get("info_hash") or "").lower()
+                    if sh and sh in failed_hashes:
+                        lbl = f"[COLOR red][SIN RESPUESTA][/COLOR] {lbl}"
+                    labels.append(lbl)
+                clamped_idx = min(max(0, preferred_stream_idx), len(visible_streams) - 1)
+                focus_idx = stream_offset + clamped_idx
+            else:
+                idx_empty_reset = len(labels)
+                labels.append("[COLOR orange]Sin fuentes con este filtro — Pulsa para mostrar todos[/COLOR]")
+                focus_idx = idx_empty_reset
+
             idx_db = len(labels)
             labels.append(
                 "[COLOR lime]Filtro: Solo Cache Debrid [ACTIVO - Pulsa para quitar][/COLOR]"
@@ -338,28 +360,54 @@ def streams(router):
             labels.append("[COLOR yellow]Buscar de nuevo (Actualizar fuentes)[/COLOR]")
 
             base_heading = f"Streams ({len(visible_streams)}): {title}" if title else f"Seleccionar stream ({len(visible_streams)})"
-            choice = xbmcgui.Dialog().select(clean_text(base_heading), labels)
+            choice = xbmcgui.Dialog().select(clean_text(base_heading), labels, preselect=focus_idx)
 
             if choice < 0:
                 return
+            if choice == idx_empty_reset:
+                filter_idx = 0
+                only_debrid = False
+                preferred_stream_idx = 0
+                continue
             if choice == idx_lang:
                 filter_idx = (filter_idx + 1) % len(filter_cycle)
+                preferred_stream_idx = 0
                 continue
             if choice == idx_db:
                 only_debrid = not only_debrid
+                preferred_stream_idx = 0
                 continue
             if choice == idx_refresh:
                 router.cache.delete(cache_key)
                 router.params["refresh"] = "true"
                 return streams(router)
 
-            chosen_stream = visible_streams[choice]
-            launched = launch_stream(router, chosen_stream, imdb_id, media_type, title)
+            chosen_pos_in_list = choice - stream_offset
+            if chosen_pos_in_list < 0 or chosen_pos_in_list >= len(visible_streams):
+                continue
+            chosen_stream = visible_streams[chosen_pos_in_list]
+            launched = launch_stream(
+                router,
+                chosen_stream,
+                imdb_id,
+                media_type,
+                title,
+                skip_resume_prompt=skip_resume_prompt,
+                forced_pos=forced_pos,
+            )
             if not launched and Config.reopen_streams_on_cancel():
                 chosen_hash = str(chosen_stream.get("infoHash") or chosen_stream.get("info_hash") or "").lower()
                 last_res = getattr(router.resolver, "last_result", None)
                 if chosen_hash and getattr(last_res, "stalled", False):
                     failed_hashes.add(chosen_hash)
+                # Advance cursor to the next healthy stream so TV remote user presses OK once
+                next_idx = chosen_pos_in_list + 1
+                while next_idx < len(visible_streams):
+                    nh = str(visible_streams[next_idx].get("infoHash") or visible_streams[next_idx].get("info_hash") or "").lower()
+                    if not nh or nh not in failed_hashes:
+                        break
+                    next_idx += 1
+                preferred_stream_idx = next_idx if next_idx < len(visible_streams) else chosen_pos_in_list
                 continue
             return
 
@@ -647,15 +695,11 @@ def _obtain_search_query(router, input_prompt):
 
 def _record_and_launch_video_search(router, query):
     router.cache.add_search_history(query)
-    choice = ui.show_select("Buscar en:", ["Peliculas", "Series", "Ambos"])
-    if choice < 0:
-        return
-    type_map = {0: "movie", 1: "series", 2: "both"}
     url = ui.build_url(
         router.base_url,
         action="search_results",
         query=query,
-        search_type=type_map[choice],
+        search_type="both",
     )
     xbmc.executebuiltin(f"Container.Update({url})")
 
@@ -833,7 +877,7 @@ def search_qr(router):
 
 def search_results(router):
     query = router.params.get("query", "")
-    search_type = router.params.get("search_type", "movie")
+    search_type = router.params.get("search_type", "both")
     if not query:
         ui.end_directory(router.handle)
         return
@@ -841,12 +885,39 @@ def search_results(router):
     router.cache.add_search_history(query)
 
     def _run_search():
-        results = []
-        if search_type in ("movie", "both"):
-            results.extend([(r, "movie") for r in router.stremio.search(query, "movie")])
-        if search_type in ("series", "both"):
-            results.extend([(r, "series") for r in router.stremio.search(query, "series")])
-        return results
+        unified = []
+        if Config.tmdb_enabled():
+            try:
+                tmdb_items, _ = router.tmdb.search_multi(query)
+                for it in tmdb_items or []:
+                    it_type = it.get("type") or "movie"
+                    norm_mt = "series" if it_type in ("series", "tv", "show") else "movie"
+                    if search_type in ("both", norm_mt):
+                        copy_it = dict(it)
+                        copy_it["type"] = norm_mt
+                        copy_it["_audio_badge"] = (
+                            "[COLOR skyblue][PELICULA][/COLOR]"
+                            if norm_mt == "movie"
+                            else "[COLOR plum][SERIE][/COLOR]"
+                        )
+                        unified.append(copy_it)
+            except Exception as e:
+                log(f"TMDB search_results notice: {e}", level="debug")
+
+        if not unified:
+            if search_type in ("movie", "both"):
+                for r in router.stremio.search(query, "movie"):
+                    c = dict(r)
+                    c["type"] = "movie"
+                    c["_audio_badge"] = "[COLOR skyblue][PELICULA][/COLOR]"
+                    unified.append(c)
+            if search_type in ("series", "both"):
+                for r in router.stremio.search(query, "series"):
+                    c = dict(r)
+                    c["type"] = "series"
+                    c["_audio_badge"] = "[COLOR plum][SERIE][/COLOR]"
+                    unified.append(c)
+        return unified
 
     all_results = run_cancellable(
         _run_search,
@@ -863,36 +934,25 @@ def search_results(router):
         ui.end_directory(router.handle)
         return
 
+    from resources.lib.routes.common import render_item_list
+
+    deduped = []
     seen = set()
-    for item, mt in all_results:
-        imdb_id = item.get("imdb_id") or item.get("id", "")
-        if imdb_id in seen:
+    for item in all_results:
+        key = item.get("imdb_id") or (f"tmdb:{item.get('tmdb_id')}" if item.get("tmdb_id") else item.get("id", ""))
+        if key and key in seen:
             continue
-        seen.add(imdb_id)
+        if key:
+            seen.add(key)
+        deduped.append(item)
 
-        name = item.get("name", "Unknown")
-        year = str(item.get("releaseInfo", item.get("year", "")))
-        poster = item.get("poster", "")
-        plot = item.get("description", "")
-
-        tag = "[PELICULA]" if mt == "movie" else "[SERIE]"
-        label = f"{tag} {name} ({year})" if year else f"{tag} {name}"
-        click = "streams" if mt == "movie" else "seasons"
-
-        ctx = make_fav_context(router, imdb_id, mt, name, year, poster)
-
-        ui.add_directory_item(
-            handle=router.handle,
-            label=label,
-            action=click,
-            base_url=router.base_url,
-            poster=poster,
-            plot=plot,
-            year=year,
-            imdb_id=imdb_id,
-            media_type=mt,
-            context_menu=ctx,
-            title=name,
-        )
-
+    ui.add_directory_item(
+        handle=router.handle,
+        label=f"[COLOR cyan][B]Buscar torrents directos en DHT para: '{query}'[/B][/COLOR]",
+        action="raw_dht_search",
+        base_url=router.base_url,
+        icon="DefaultAddonsSearch.png",
+        query=query,
+    )
+    render_item_list(router, deduped, "movie")
     ui.end_directory(router.handle, content_type="videos")

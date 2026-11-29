@@ -70,6 +70,13 @@ class PlaybackManager:
             cache.set("_p2p_privacy_warned", True, ttl=31536000)
         return True, "", False
 
+    def _is_elementum_available(self) -> bool:
+        """True if Elementum HTTP daemon is alive or plugin.video.elementum is enabled in Kodi."""
+        if self.elementum.is_alive(timeout=0.6):
+            return True
+        from resources.lib import compat
+        return compat.is_addon_enabled("plugin.video.elementum")
+
     def get_preferred_engine(self) -> str:
         """Determines the active torrent engine based on settings and real-time probes."""
         setting = Config.torrent_engine() or "Integrado"
@@ -80,8 +87,6 @@ class PlaybackManager:
                 return "Integrado"
             if self.torrserver.is_alive(timeout=0.8):
                 return "TorrServer"
-            if self.elementum.is_alive(timeout=1.0):
-                return "Elementum"
             return "Integrado"
         return setting
 
@@ -168,8 +173,9 @@ class PlaybackManager:
                     ts_res = self._call_provider(self.torrserver, release, on_progress, cancel_event)
                     if not ts_res.fallback_notice:
                         ts_res.fallback_notice = notice
-                    return ts_res
-                if self.elementum.is_alive(timeout=0.8):
+                    if ts_res.success or getattr(ts_res, "cancelled_by_user", False) or getattr(ts_res, "stalled", False) or _cancelled():
+                        return ts_res
+                if self._is_elementum_available():
                     notice = "Motor Integrado no disponible. Usando Elementum..."
                     _notify(notice)
                     el_res = self._call_provider(self.elementum, release, on_progress, cancel_event)
@@ -180,22 +186,35 @@ class PlaybackManager:
 
             elif pref == "TorrServer":
                 ts_res = self._call_provider(self.torrserver, release, on_progress, cancel_event)
-                if ts_res.success or getattr(ts_res, "cancelled_by_user", False) or _cancelled():
+                if (
+                    ts_res.success
+                    or getattr(ts_res, "cancelled_by_user", False)
+                    or getattr(ts_res, "stalled", False)
+                    or _cancelled()
+                ):
                     return ts_res
-                if self.embedded.is_alive(timeout=0.6):
-                    notice = "TorrServer no detectado. Usando Motor Integrado..."
-                    _notify(notice)
-                    emb_res = self._call_provider(self.embedded, release, on_progress, cancel_event)
-                    if not emb_res.fallback_notice:
-                        emb_res.fallback_notice = notice
+                log("TorrServer not available, cascading on-demand to Motor Integrado...", level="info")
+                notice_emb = "TorrServer apagado o no detectado. Usando Motor Integrado..."
+                _notify(notice_emb)
+                emb_res = self._call_provider(self.embedded, release, on_progress, cancel_event)
+                if not emb_res.fallback_notice:
+                    emb_res.fallback_notice = notice_emb
+                if (
+                    emb_res.success
+                    or getattr(emb_res, "cancelled_by_user", False)
+                    or getattr(emb_res, "stalled", False)
+                    or _cancelled()
+                ):
                     return emb_res
-                log("TorrServer not available, initiating sub-second Elementum fallback...", level="info")
-                notice = "TorrServer no detectado. Usando Elementum..."
-                _notify(notice)
-                el_res = self._call_provider(self.elementum, release, on_progress, cancel_event)
-                if not el_res.fallback_notice:
-                    el_res.fallback_notice = notice
-                return el_res
+                if self._is_elementum_available():
+                    log("Embedded engine also unavailable, cascading to Elementum...", level="info")
+                    notice_el = "TorrServer y Motor Integrado no disponibles. Usando Elementum..."
+                    _notify(notice_el)
+                    el_res = self._call_provider(self.elementum, release, on_progress, cancel_event)
+                    if not el_res.fallback_notice:
+                        el_res.fallback_notice = notice_el
+                    return el_res
+                return emb_res
 
             elif pref == "Elementum":
                 el_res = self._call_provider(self.elementum, release, on_progress, cancel_event)
@@ -214,6 +233,13 @@ class PlaybackManager:
                     if not ts_res.fallback_notice:
                         ts_res.fallback_notice = notice
                     return ts_res
+                if not getattr(el_res, "stalled", False):
+                    notice_emb = "Elementum no disponible. Usando Motor Integrado..."
+                    _notify(notice_emb)
+                    emb_res = self._call_provider(self.embedded, release, on_progress, cancel_event)
+                    if not emb_res.fallback_notice:
+                        emb_res.fallback_notice = notice_emb
+                    return emb_res
                 return el_res
 
         # 4. Direct HTTP

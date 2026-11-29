@@ -32,6 +32,8 @@ _ROUTE_MAP = {
     "widget_spanish": ("resources.lib.routes.home", "widget_spanish"),
     "widget_platforms": ("resources.lib.routes.home", "widget_platforms"),
     "continue_watching": ("resources.lib.routes.home", "continue_watching"),
+    "resume_play": ("resources.lib.routes.home", "resume_play"),
+    "remove_continue_watching": ("resources.lib.routes.home", "remove_continue_watching"),
     "favorites": ("resources.lib.routes.home", "favorites"),
     "toggle_favorite": ("resources.lib.routes.home", "toggle_favorite"),
     "history": ("resources.lib.routes.home", "history"),

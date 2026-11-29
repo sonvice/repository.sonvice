@@ -165,6 +165,8 @@ def end_directory(
     succeeded=True,
 ):
     """Finalize the directory listing."""
+    if handle is None or int(handle) < 0:
+        return
     if content_type:
         try:
             xbmcplugin.setContent(handle, content_type)
@@ -223,9 +225,11 @@ def show_input(heading="Buscar", input_type=xbmcgui.INPUT_ALPHANUM):
     return xbmcgui.Dialog().input(clean_text(heading), type=input_type)
 
 
-def show_select(heading, options):
+def show_select(heading, options, preselect=-1):
     """Show a selection dialog. Returns selected index or -1."""
     clean_opts = [clean_text(str(o)) for o in options]
+    if preselect is not None and int(preselect) >= 0:
+        return xbmcgui.Dialog().select(clean_text(heading), clean_opts, preselect=int(preselect))
     return xbmcgui.Dialog().select(clean_text(heading), clean_opts)
 
 

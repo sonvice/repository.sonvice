@@ -4,6 +4,7 @@ Rotten Tomatoes & OMDB Client — Provides Tomatometer ratings, audience scores,
 awards, and descriptions for movies and series with SQLite caching.
 """
 import json
+import time
 import urllib.parse
 import urllib.request
 from resources.lib.cache import CacheDB
@@ -18,7 +19,7 @@ class RottenTomatoesClient:
     def __init__(self):
         self.cache = CacheDB()
 
-    def get_info(self, title, year="", imdb_id="", media_type="movie"):
+    def get_info(self, title, year="", imdb_id="", media_type="movie", deadline=None):
         """
         Fetches Rotten Tomatoes score, Metascore, plot, and awards with caching.
         """
@@ -38,14 +39,19 @@ class RottenTomatoesClient:
             if cached and isinstance(cached, dict):
                 return cached
 
-        info = self._fetch_from_api(clean_title, clean_year, clean_imdb)
+        if deadline is not None and time.monotonic() >= deadline:
+            return {}
 
-        if Config.cache_enabled():
-            self.cache.set(cache_key, info, ttl_hours=24 * 7)  # 7 days cache
+        info = self._fetch_from_api(clean_title, clean_year, clean_imdb, deadline=deadline)
+
+        if Config.cache_enabled() and isinstance(info, dict):
+            has_data = bool(info.get("rt_score") or info.get("metascore") or info.get("awards"))
+            ttl_secs = 86400 * 7 if has_data else 86400
+            self.cache.set(cache_key, info, ttl=ttl_secs)
 
         return info
 
-    def _fetch_from_api(self, title, year, imdb_id):
+    def _fetch_from_api(self, title, year, imdb_id, deadline=None):
         res = {
             "rt_score": "",
             "metascore": "",
@@ -54,36 +60,39 @@ class RottenTomatoesClient:
             "rated": "",
             "box_office": ""
         }
+        budget_end = deadline if deadline is not None else (time.monotonic() + 2.2)
+
+        def _query_omdb(query_qs):
+            for key in OMDB_API_KEYS:
+                rem = budget_end - time.monotonic()
+                if rem <= 0.15:
+                    return False
+                try:
+                    url = f"https://www.omdbapi.com/?{query_qs}&apikey={key}"
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=min(1.2, rem)) as resp:
+                        data = json.loads(resp.read(262144).decode("utf-8", errors="ignore"))
+                        if data.get("Response") == "True":
+                            self._extract_data(data, res)
+                            return True
+                        err_msg = str(data.get("Error") or "").lower()
+                        if "not found" in err_msg or "incorrect imdb" in err_msg:
+                            # Valid API response saying item doesn't exist: don't burn remaining keys
+                            return True
+                except Exception as e:
+                    log(f"OMDb lookup error ({key}): {e}", level="debug")
+            return False
 
         # 1. Try with IMDB ID
         if imdb_id and imdb_id.startswith("tt"):
-            for key in OMDB_API_KEYS:
-                try:
-                    url = f"http://www.omdbapi.com/?i={imdb_id}&apikey={key}"
-                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=2.5) as resp:
-                        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                        if data.get("Response") == "True":
-                            self._extract_data(data, res)
-                            return res
-                except Exception as e:
-                    log(f"OMDb lookup error ({key}): {e}", level="debug")
+            if _query_omdb(f"i={urllib.parse.quote(imdb_id)}"):
+                return res
 
         # 2. Try with Title + Year
-        if title:
+        if title and time.monotonic() < budget_end:
             q = urllib.parse.quote(title)
-            y_param = f"&y={year}" if year else ""
-            for key in OMDB_API_KEYS:
-                try:
-                    url = f"http://www.omdbapi.com/?t={q}{y_param}&apikey={key}"
-                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=2.5) as resp:
-                        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                        if data.get("Response") == "True":
-                            self._extract_data(data, res)
-                            return res
-                except Exception as e:
-                    log(f"OMDb title lookup error ({key}): {e}", level="debug")
+            y_param = f"&y={urllib.parse.quote(year)}" if year else ""
+            _query_omdb(f"t={q}{y_param}")
 
         return res
 
@@ -131,17 +140,25 @@ class RottenTomatoesClient:
 
     def enrich_items(self, items):
         """
-        Enriches a list of items with Rotten Tomatoes data in parallel.
+        Enriches a list of items with Rotten Tomatoes data in parallel within a strict 1.5s budget.
         """
         if not Config.rt_enabled() or not items:
             return items
+
+        batch_deadline = time.monotonic() + 1.5
 
         def _enrich_single(it):
             title = it.get("original_title") or it.get("title") or it.get("name", "")
             year = it.get("year") or it.get("releaseInfo", "")
             imdb_id = it.get("imdb_id", "")
             media_type = it.get("media_type") or it.get("type", "movie")
-            info = self.get_info(title=title, year=year, imdb_id=imdb_id, media_type=media_type)
+            info = self.get_info(
+                title=title,
+                year=year,
+                imdb_id=imdb_id,
+                media_type=media_type,
+                deadline=batch_deadline,
+            )
             if info:
                 if info.get("rt_score"):
                     it["rt_score"] = info["rt_score"]

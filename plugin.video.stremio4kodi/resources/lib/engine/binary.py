@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -97,6 +98,11 @@ def _apple_mobile_os():
     return "iOS"
 
 
+def _is_32bit_userspace() -> bool:
+    """Detect 32-bit userspace/Python running atop a 64-bit kernel (e.g. CoreELEC-ng armhf on aarch64)."""
+    return struct.calcsize("P") * 8 == 32
+
+
 def platform_key():
     """Return `(os_name, arch)` matching rivulet-engine release naming."""
     if _is_android():
@@ -110,12 +116,13 @@ def platform_key():
         }.get(system, system)
 
     machine = (platform.machine() or "").lower()
+    userspace_32 = _is_32bit_userspace()
     if machine in ("x86_64", "amd64"):
-        arch = "x86_64"
+        arch = "i386" if userspace_32 else "x86_64"
     elif machine in ("i386", "i686", "x86"):
         arch = "i386"
     elif machine in ("aarch64", "arm64", "arm64-v8a"):
-        arch = "arm64"
+        arch = "armv7" if userspace_32 else "arm64"
     elif machine.startswith("armv7") or machine in ("armhf", "armeabi-v7a", "armv8l"):
         arch = "armv7"
     elif machine.startswith("armv6"):
