@@ -34,9 +34,20 @@ class PlaybackMonitor(xbmc.Player):
         self._auto_next_notified = False
         self._auto_next_in_progress = False
         self._last_reopen_time = 0.0
+        self._trailer_active = False
 
     def onPlayBackStarted(self):
         """Called when playback starts."""
+        if self.cache.get("_is_playing_trailer"):
+            self._playing = False
+            self._trailer_active = True
+            try:
+                self.cache.delete("_is_playing_trailer")
+            except Exception:
+                pass
+            log("Trailer playback started (isolated from main PlaybackMonitor)", level="info")
+            return
+        self._trailer_active = False
         self._playing = True
         try:
             self.cache.delete("_is_launching_playback")
@@ -221,6 +232,10 @@ class PlaybackMonitor(xbmc.Player):
 
     def onPlayBackEnded(self):
         """Called when playback reaches the end."""
+        if getattr(self, "_trailer_active", False):
+            self._trailer_active = False
+            self._playing = False
+            return
         self._playing = False
         log("Playback ended", level="info")
 

@@ -281,6 +281,12 @@ class TMDBClient:
         data = self._get(f"/{media_type}/{tmdb_id}/external_ids", cache_ttl=86400)
         return data.get("imdb_id", "") or ""
 
+    def get_videos(self, media_type, tmdb_id):
+        lang_short = (Config.language() or "es").lower()[:2]
+        params = {"include_video_language": f"{lang_short},es,en,null"}
+        data = self._get(f"/{media_type}/{tmdb_id}/videos", params=params, cache_ttl=21600)
+        return data.get("results", []) if isinstance(data, dict) else []
+
     def find_by_imdb_id(self, imdb_id):
         if not imdb_id or not imdb_id.startswith("tt"):
             return None, None

@@ -65,6 +65,19 @@ def format_display_title(title, original_title):
 
 
 def make_fav_context(router, imdb_id, media_type, title, year, poster, tmdb_id=""):
+    tr_params = {
+        "action": "play_trailer",
+        "mode": "direct",
+        "imdb_id": imdb_id,
+        "media_type": media_type,
+        "title": title,
+    }
+    if tmdb_id:
+        tr_params["tmdb_id"] = tmdb_id
+    if poster:
+        tr_params["poster"] = poster
+    tr_url = ui.build_url(router.base_url, **tr_params)
+
     fav_label = "Quitar de Favoritos" if router.cache.is_favorite(imdb_id) else "Agregar a Favoritos"
     fav_url = ui.build_url(
         router.base_url,
@@ -75,7 +88,10 @@ def make_fav_context(router, imdb_id, media_type, title, year, poster, tmdb_id="
         year=year,
         poster=poster,
     )
-    ctx = [(fav_label, f"RunPlugin({fav_url})")]
+    ctx = [
+        ("Ver Trailer", f"RunPlugin({tr_url})"),
+        (fav_label, f"RunPlugin({fav_url})"),
+    ]
 
     if media_type == "movie":
         sub_url = ui.build_url(
@@ -149,7 +165,7 @@ def render_item_list(router, items, default_media_type="movie"):
         click = ("tmdb_seasons" if tmdb_id else "seasons") if is_series else "streams"
 
         fav_id = imdb_id if imdb_id else f"tmdb:{tmdb_id}"
-        ctx = make_fav_context(router, fav_id, media_type, title, year, poster)
+        ctx = make_fav_context(router, fav_id, media_type, title, year, poster, tmdb_id=str(tmdb_id or ""))
 
         meta_header = []
         if rating:
@@ -459,6 +475,7 @@ def launch_stream(router, stream, imdb_id, media_type, title, skip_resume_prompt
 
     try:
         router.cache.delete("_playback_finished_naturally")
+        router.cache.delete("_is_playing_trailer")
     except Exception:
         pass
     router.cache.set("_is_launching_playback", True, ttl=300)

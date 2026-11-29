@@ -42,6 +42,7 @@ def add_directory_item(
     """
     rating = extra_params.pop("rating", "")
     genres = extra_params.pop("genres", "")
+    trailer = extra_params.pop("trailer", "")
 
     params = {"action": action}
     if imdb_id:
@@ -85,6 +86,24 @@ def add_directory_item(
         genre_list = [g.strip() for g in str(genres).split(",") if g.strip()]
         if genre_list:
             info["genre"] = genre_list
+
+    if not trailer and action in ("streams", "seasons", "tmdb_seasons", "resume_play"):
+        t_tmdb = str(extra_params.get("tmdb_id") or "")
+        if imdb_id or t_tmdb:
+            tr_params = {
+                "action": "play_trailer",
+                "media_type": "series" if media_type in ("series", "tvshow") else "movie",
+                "title": extra_params.get("title") or safe_label,
+            }
+            if imdb_id:
+                tr_params["imdb_id"] = imdb_id
+            if t_tmdb:
+                tr_params["tmdb_id"] = t_tmdb
+            if poster:
+                tr_params["poster"] = poster
+            trailer = build_url(base_url, **tr_params)
+    if trailer:
+        info["trailer"] = trailer
 
     if info:
         try:

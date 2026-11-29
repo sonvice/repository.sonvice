@@ -627,8 +627,11 @@ class TestPhase3UX(unittest.TestCase):
                 def read(self, _n=-1): return self._raw
 
             def _fake_urlopen(req, timeout=1.0):
-                calls.append(req.full_url)
-                self.assertTrue(req.full_url.startswith("https://www.omdbapi.com/"))
+                url_str = req.full_url if hasattr(req, "full_url") else str(req)
+                if "omdbapi.com" not in url_str:
+                    return orig_urlopen(req, timeout=timeout)
+                calls.append(url_str)
+                self.assertTrue(url_str.startswith("https://www.omdbapi.com/"))
                 if "tt0133093" in req.full_url:
                     return _FakeResp({
                         "Response": "True",

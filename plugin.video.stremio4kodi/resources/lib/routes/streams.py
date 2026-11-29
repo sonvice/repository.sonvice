@@ -350,6 +350,8 @@ def streams(router):
                 labels.append("[COLOR orange]Sin fuentes con este filtro — Pulsa para mostrar todos[/COLOR]")
                 focus_idx = idx_empty_reset
 
+            idx_trailer = len(labels)
+            labels.append("[COLOR gold]Ver Trailer Oficial (Video Directo)[/COLOR]")
             idx_db = len(labels)
             labels.append(
                 "[COLOR lime]Filtro: Solo Cache Debrid [ACTIVO - Pulsa para quitar][/COLOR]"
@@ -373,6 +375,16 @@ def streams(router):
                 filter_idx = (filter_idx + 1) % len(filter_cycle)
                 preferred_stream_idx = 0
                 continue
+            if choice == idx_trailer:
+                _launch_trailer_direct(
+                    router,
+                    imdb_id=imdb_id,
+                    tmdb_id=tmdb_id,
+                    media_type=media_type,
+                    title=title,
+                    poster=router.params.get("poster", ""),
+                )
+                return
             if choice == idx_db:
                 only_debrid = not only_debrid
                 preferred_stream_idx = 0
@@ -414,6 +426,108 @@ def streams(router):
     except Exception as e:
         log(f"Stream error: {e}", level="error")
         ui.show_notification(sanitize_user_error(e, "Error seleccionando stream."), icon=xbmcgui.NOTIFICATION_ERROR)
+
+
+def _build_trailer_listitem(trailer: dict, media_title: str = "", poster: str = ""):
+    base_title = clean_text(media_title or trailer.get("title") or "Trailer")
+    sub_name = clean_text(trailer.get("title") or "Trailer")
+    qual = clean_text(trailer.get("quality") or "HD")
+    full_label = (
+        f"{base_title} — {sub_name} [{qual}]"
+        if base_title and sub_name.lower() not in base_title.lower()
+        else f"{base_title} [{qual}]"
+    )
+    play_url = trailer["url"]
+    li = xbmcgui.ListItem(label=full_label, path=play_url)
+    thumb = trailer.get("thumb") or poster or ""
+    art = {}
+    if thumb:
+        art["thumb"] = thumb
+        art["fanart"] = thumb
+    if poster:
+        art["poster"] = poster
+    if art:
+        li.setArt(art)
+    info = {
+        "title": full_label,
+        "mediatype": "video",
+        "plot": f"Trailer oficial ({trailer.get('source', 'Directo')})",
+    }
+    if trailer.get("duration"):
+        info["duration"] = int(trailer["duration"])
+    compat.set_video_info(li, info)
+    return play_url, li
+
+
+def _launch_trailer_direct(router, imdb_id="", tmdb_id="", media_type="movie", title="", poster=""):
+    heading = f"Trailer: {clean_text(title)}" if title else "Cargando trailer"
+    best = run_cancellable(
+        lambda: router.trailers.get_best_trailer(
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            media_type=media_type,
+            tmdb_client=router.tmdb if Config.tmdb_enabled() else None,
+        ),
+        heading=heading,
+        message="Obteniendo video directo en alta definicion...",
+    )
+    if best is CANCELLED:
+        return False
+    if not best or not best.get("url"):
+        ui.show_notification("No hay trailer disponible para este titulo.", icon=xbmcgui.NOTIFICATION_WARNING)
+        return False
+
+    play_url, li = _build_trailer_listitem(best, media_title=title, poster=poster)
+    router.cache.set("_is_playing_trailer", True, ttl=600)
+    if play_url.startswith("plugin://"):
+        xbmc.executebuiltin(f'PlayMedia("{play_url}")')
+    else:
+        xbmc.Player().play(play_url, li)
+    return True
+
+
+def play_trailer(router):
+    """Play official direct MP4/HLS trailer via Info Dialog (`setResolvedUrl`) or context menu (`Player.play`)."""
+    imdb_id = router.params.get("imdb_id", "")
+    tmdb_id = router.params.get("tmdb_id", "")
+    media_type = router.params.get("media_type", "movie")
+    title = router.params.get("title", "")
+    poster = router.params.get("poster", "")
+    direct_mode = router.params.get("mode") == "direct" or router.handle is None or int(router.handle) < 0
+
+    if direct_mode:
+        if router.handle is not None and int(router.handle) >= 0:
+            ui.end_directory(router.handle, succeeded=False)
+        _launch_trailer_direct(
+            router,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            media_type=media_type,
+            title=title,
+            poster=poster,
+        )
+        return
+
+    heading = f"Trailer: {clean_text(title)}" if title else "Cargando trailer"
+    best = run_cancellable(
+        lambda: router.trailers.get_best_trailer(
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            media_type=media_type,
+            tmdb_client=router.tmdb if Config.tmdb_enabled() else None,
+        ),
+        heading=heading,
+        message="Obteniendo video directo en alta definicion...",
+    )
+    if best is CANCELLED or not best or not best.get("url"):
+        if best is not CANCELLED:
+            ui.show_notification("No hay trailer disponible para este titulo.", icon=xbmcgui.NOTIFICATION_WARNING)
+        xbmcplugin.setResolvedUrl(router.handle, False, xbmcgui.ListItem())
+        return
+
+    _play_url, li = _build_trailer_listitem(best, media_title=title, poster=poster)
+    router.cache.set("_is_playing_trailer", True, ttl=600)
+    xbmcplugin.setResolvedUrl(router.handle, True, li)
 
 
 def search_subtitles(router):

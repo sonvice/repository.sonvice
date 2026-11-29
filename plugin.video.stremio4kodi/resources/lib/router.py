@@ -61,6 +61,7 @@ _ROUTE_MAP = {
     "catalog_list": ("resources.lib.routes.catalogs", "catalog_list_route"),
     # Streams, playback, search & subtitles
     "streams": ("resources.lib.routes.streams", "streams"),
+    "play_trailer": ("resources.lib.routes.streams", "play_trailer"),
     "play": ("resources.lib.routes.streams", "play"),
     "play_external": ("resources.lib.routes.streams", "play_external"),
     "manual_torrent": ("resources.lib.routes.streams", "manual_torrent"),
@@ -118,6 +119,7 @@ class Router:
         self._bitsearch = None
         self._tmdb = None
         self._rt = None
+        self._trailers = None
 
     @property
     def stremio(self):
@@ -175,6 +177,13 @@ class Router:
             self._rt = RottenTomatoesClient()
         return self._rt
 
+    @property
+    def trailers(self):
+        if self._trailers is None:
+            from resources.lib.trailers import TrailerClient
+            self._trailers = TrailerClient(cache=self.cache)
+        return self._trailers
+
     @staticmethod
     def _format_display_title(title, original_title):
         return format_display_title(title, original_title)
@@ -202,5 +211,5 @@ class Router:
             log(f"Error [{action}]: {e}", level="error")
             log(traceback.format_exc(), level="error")
             ui.show_notification(sanitize_user_error(e), icon=xbmcgui.NOTIFICATION_ERROR)
-            if action != "play":
+            if action not in ("play", "play_trailer"):
                 ui.end_directory(self.handle, succeeded=False)

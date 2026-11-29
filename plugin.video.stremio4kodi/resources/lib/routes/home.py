@@ -170,7 +170,17 @@ def continue_watching(router):
             content_id=content_id,
             title=title,
         )
+        tr_url = ui.build_url(
+            router.base_url,
+            action="play_trailer",
+            mode="direct",
+            imdb_id=series_imdb or content_id,
+            media_type=mt,
+            title=title,
+            poster=poster,
+        )
         ctx = [
+            ("Ver Trailer", f"RunPlugin({tr_url})"),
             ("Elegir otra fuente (Streams)", f"RunPlugin({pick_url})"),
             ("Empezar desde el principio", f"RunPlugin({restart_url})"),
         ]
@@ -280,7 +290,22 @@ def favorites(router):
             year=year,
             poster=poster,
         )
-        ctx = [("Quitar de Favoritos", f"RunPlugin({ctx_url})")]
+        tr_params = {
+            "action": "play_trailer",
+            "mode": "direct",
+            "imdb_id": imdb_id,
+            "media_type": mt,
+            "title": title,
+        }
+        if tmdb_id:
+            tr_params["tmdb_id"] = tmdb_id
+        if poster:
+            tr_params["poster"] = poster
+        tr_url = ui.build_url(router.base_url, **tr_params)
+        ctx = [
+            ("Ver Trailer", f"RunPlugin({tr_url})"),
+            ("Quitar de Favoritos", f"RunPlugin({ctx_url})"),
+        ]
 
         if mt == "movie":
             sub_url = ui.build_url(
