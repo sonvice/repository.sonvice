@@ -6,6 +6,7 @@ Zero xbmc* imports inside mediacore/.
 """
 import json
 import re
+import struct
 import time
 from typing import Callable, Optional
 import urllib.error
@@ -191,6 +192,7 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         """
         deadline = time.monotonic() + max_wait_s
         got_bytes = 0
+        self._last_header_sample = b""
         while got_bytes < want_bytes and time.monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 return got_bytes
@@ -206,9 +208,11 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
                 with urllib.request.urlopen(req, timeout=remaining) as resp:
                     chunk = resp.read(65536)
                     if chunk:
+                        if len(self._last_header_sample) < 65536:
+                            self._last_header_sample += chunk[: 65536 - len(self._last_header_sample)]
                         got_bytes += len(chunk)
                         if on_progress is not None:
-                            pct = min(82, 58 + int((got_bytes * 24) / max(1, want_bytes)))
+                            pct = min(74, 58 + int((got_bytes * 16) / max(1, want_bytes)))
                             on_progress(pct, f"Cargando buffer inicial ({got_bytes // 1024} KB)...")
                         if got_bytes >= 32768:
                             return got_bytes
@@ -221,6 +225,175 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
                 return got_bytes
             self._sleep(0.4)
         return got_bytes
+
+    @staticmethod
+    def _extract_file_length(stats: dict, file_idx: int) -> int:
+        if not isinstance(stats, dict):
+            return 0
+        files = stats.get("files")
+        if not isinstance(files, list) or file_idx < 0 or file_idx >= len(files):
+            return 0
+        entry = files[file_idx]
+        if not isinstance(entry, dict):
+            return 0
+        try:
+            return max(0, int(entry.get("length") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _read_range_bytes(self, stream_url: str, start: int, end: int, timeout_s: float = 8.0) -> bytes:
+        if end < start or start < 0:
+            return b""
+        req = urllib.request.Request(
+            stream_url,
+            headers={
+                "User-Agent": "Kodi",
+                "Range": f"bytes={start}-{end}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return resp.read(max(1, end - start + 1))
+
+    def _warm_range_span(
+        self,
+        stream_url: str,
+        start: int,
+        length: int,
+        file_length: int,
+        deadline: float,
+        label: str,
+        base_pct: int = 75,
+        span_pct: int = 9,
+        on_progress=None,
+        cancel_event=None,
+    ) -> int:
+        if file_length <= 0 or length <= 0:
+            return 0
+        end_limit = min(file_length, start + length)
+        cur = max(0, start)
+        total = max(1, end_limit - cur)
+        warmed = 0
+        chunk_size = 524288  # 512 KB slices fit cleanly inside Kodi/HTTP timeouts
+        while cur < end_limit and time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return warmed
+            req_end = min(end_limit - 1, cur + chunk_size - 1)
+            remaining = max(2.0, min(8.0, deadline - time.monotonic()))
+            try:
+                data = self._read_range_bytes(stream_url, cur, req_end, timeout_s=remaining)
+            except Exception:
+                data = b""
+            if not data:
+                break
+            warmed += len(data)
+            cur += len(data)
+            if on_progress is not None:
+                pct = min(base_pct + span_pct, base_pct + int((warmed * span_pct) / total))
+                mb_done = warmed / (1024 * 1024)
+                mb_tot = total / (1024 * 1024)
+                if mb_tot >= 0.9:
+                    on_progress(pct, f"{label} ({mb_done:.1f}/{mb_tot:.1f} MB)...")
+                else:
+                    on_progress(pct, f"{label} ({warmed // 1024} KB)...")
+        return warmed
+
+    def _warm_container_indices(
+        self,
+        stream_url: str,
+        file_length: int,
+        header_bytes: bytes = b"",
+        max_wait_s: float = 28.0,
+        on_progress=None,
+        cancel_event=None,
+    ) -> None:
+        """
+        Pre-warm non-faststart MP4 `moov` atoms (after `free`/`mdat`) or MKV/AVI tail indices
+        so Kodi's FFmpeg demuxer does not hit CFileCurl's ~10s read timeout on EOF seeks.
+        """
+        if file_length <= 524288:
+            return
+        deadline = time.monotonic() + max_wait_s
+
+        if len(header_bytes) >= 8 and header_bytes[4:8] == b"ftyp":
+            off = 0
+            found_moov = False
+            for _ in range(16):
+                if off >= file_length or time.monotonic() >= deadline:
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                if off + 16 <= len(header_bytes):
+                    box_hdr = header_bytes[off: off + 16]
+                else:
+                    remaining = max(2.0, min(8.0, deadline - time.monotonic()))
+                    try:
+                        box_hdr = self._read_range_bytes(
+                            stream_url, off, min(file_length - 1, off + 15), timeout_s=remaining
+                        )
+                    except Exception:
+                        break
+                if len(box_hdr) < 8:
+                    break
+                sz32, box_type = struct.unpack(">I4s", box_hdr[:8])
+                if sz32 == 1:
+                    if len(box_hdr) < 16:
+                        break
+                    sz = struct.unpack(">Q", box_hdr[8:16])[0]
+                elif sz32 == 0:
+                    sz = file_length - off
+                else:
+                    sz = sz32
+                if sz < 8 or off + sz > file_length + 8:
+                    break
+                if box_type == b"moov":
+                    found_moov = True
+                    # Faststart MP4 has moov near offset 0; warm up to 16 MB when located later (e.g. EOF)
+                    if off >= 65536 or sz > 65536:
+                        if on_progress is not None:
+                            on_progress(75, "Cargando indice MP4 para inicio rapido...")
+                        self._warm_range_span(
+                            stream_url,
+                            off,
+                            min(sz, 16 * 1024 * 1024),
+                            file_length,
+                            deadline,
+                            "Cargando indice MP4",
+                            base_pct=75,
+                            span_pct=9,
+                            on_progress=on_progress,
+                            cancel_event=cancel_event,
+                        )
+                    break
+                off += sz
+
+            if not found_moov and time.monotonic() < deadline:
+                tail_start = max(0, file_length - 1048576)
+                self._warm_range_span(
+                    stream_url,
+                    tail_start,
+                    file_length - tail_start,
+                    file_length,
+                    deadline,
+                    "Preparando cierre MP4",
+                    on_progress=on_progress,
+                    cancel_event=cancel_event,
+                )
+            return
+
+        # Non-MP4 containers (MKV/WebM/AVI): warm EOF seek table (Cues / idx1)
+        if on_progress is not None:
+            on_progress(76, "Cargando indices de reproduccion...")
+        tail_start = max(0, file_length - 524288)
+        self._warm_range_span(
+            stream_url,
+            tail_start,
+            file_length - tail_start,
+            file_length,
+            deadline,
+            "Cargando indices de reproduccion",
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
 
     def _remove_torrent(self, info_hash: str) -> None:
         get_supervisor().remove_torrent(info_hash, server_url=self.base_url)
@@ -309,6 +482,18 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
                 error="Torrent sin descarga activa (0 B/s). Elige otro enlace.",
                 stalled=True,
             )
+
+        file_length = self._extract_file_length(stats, file_idx)
+        self._warm_container_indices(
+            stream_url,
+            file_length=file_length,
+            header_bytes=getattr(self, "_last_header_sample", b""),
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+        if _cancelled():
+            self._remove_torrent(info_hash)
+            return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
 
         _prog(85, "Video listo. Cargando detalles y subtitulos...")
         log(f"Embedded engine resolved stream ({got} bytes ready): {self.base_url}/{info_hash}/{file_idx}", level="info")

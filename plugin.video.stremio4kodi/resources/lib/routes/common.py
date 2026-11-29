@@ -12,7 +12,7 @@ import xbmcgui
 from resources.lib import compat, ui
 from resources.lib.config import Config
 from resources.lib.logger import log
-from resources.lib.textutil import clean_text, escape_label
+from resources.lib.textutil import clean_text, escape_label, sanitize_user_error
 
 
 def format_display_title(title, original_title):

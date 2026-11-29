@@ -334,6 +334,139 @@ class TestEmbeddedEngine(unittest.TestCase):
             self.assertEqual(cancel_flags, [True])
             r.cache.close()
 
+    def test_launch_stream_error_notifies_without_nameerror(self):
+        from resources.lib.mediacore.models import PlaybackResult
+
+        with install_kodi_stubs(
+            reload=(
+                "resources.lib.compat",
+                "resources.lib.config",
+                "resources.lib.cache",
+                "resources.lib.ui_async",
+                "resources.lib.ui",
+                "resources.lib.router",
+                "resources.lib.routes.common",
+            ),
+            settings={"torrent_engine": "Integrado", "resume_enabled": "false", "subs_auto_download": "false", "tmdb_enabled": "false"},
+        ) as ctx:
+            r = ctx.router.Router()
+            r.base_url = "plugin://plugin.video.stremio4kodi/"
+            r.params = {}
+            r.resolver.last_result = PlaybackResult(
+                success=False,
+                provider="Integrado",
+                title="Test Fail",
+                error="Torrent sin descarga activa (0 B/s). Elige otro enlace.",
+            )
+            r.resolver.resolve = lambda stream, on_progress=None, cancel_event=None: None
+
+            launched = ctx.common.launch_stream(
+                r,
+                {"title": "Test Fail", "infoHash": "c" * 40},
+                "tt1234567",
+                "movie",
+                "Test Fail",
+            )
+            self.assertFalse(launched)
+            self.assertTrue(any("0 B/s" in str(n) for n in ctx.env.notifications))
+            r.cache.close()
+
+    def test_embedded_provider_warms_eof_moov_box_on_non_faststart_mp4(self):
+        import struct
+
+        total_size = 5_000_000
+        ftyp_sz = 36
+        free_sz = 1_500_000
+        mdat_off = ftyp_sz + free_sz
+        moov_sz = 600_000
+        moov_off = total_size - moov_sz
+        mdat_sz = moov_off - mdat_off
+
+        ftyp_hdr = struct.pack(">I4s", ftyp_sz, b"ftyp") + b"mp42" + b"\x00" * 24
+        free_hdr = struct.pack(">I4s", free_sz, b"free")
+        mdat_hdr = struct.pack(">I4sQ", 1, b"mdat", mdat_sz)
+        moov_hdr = struct.pack(">I4s", moov_sz, b"moov")
+
+        recorded_ranges = []
+
+        class _RangeMp4Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                body = json.dumps({"files": [{"path": "Movie.2026.1080p.mp4", "length": total_size}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/heartbeat":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"success":true}')
+                    return
+                rng = self.headers.get("Range", "bytes=0-65535")
+                spec = rng.replace("bytes=", "").strip()
+                s_str, e_str = spec.split("-", 1)
+                start = int(s_str)
+                end = int(e_str) if e_str else total_size - 1
+                end = min(total_size - 1, end)
+                recorded_ranges.append((start, end))
+
+                span = end - start + 1
+                buf = bytearray(b"\x00" * span)
+
+                def _overlay(off, patch):
+                    if off + len(patch) <= start or off > end:
+                        return
+                    for i, b_val in enumerate(patch):
+                        pos = off + i
+                        if start <= pos <= end:
+                            buf[pos - start] = b_val
+
+                _overlay(0, ftyp_hdr)
+                _overlay(ftyp_sz, free_hdr)
+                _overlay(mdat_off, mdat_hdr)
+                _overlay(moov_off, moov_hdr)
+
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+                self.send_header("Content-Length", str(len(buf)))
+                self.end_headers()
+                self.wfile.write(bytes(buf))
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeMp4Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            with install_kodi_stubs(
+                reload=(
+                    "resources.lib.compat",
+                    "resources.lib.config",
+                    "resources.lib.mediacore.playback.embedded",
+                ),
+                settings={"torrent_engine": "Integrado", "embedded_engine_url": base_url},
+            ) as ctx:
+                from resources.lib.mediacore.models import StreamRelease
+
+                emb = ctx.embedded.EmbeddedEngineProvider(base_url=base_url, ensure_running_fn=lambda: True, sleep_fn=lambda _s: None)
+                rel = StreamRelease(title="Movie 2026 MP4", info_hash="d" * 40, url=f"magnet:?xt=urn:btih:{'d' * 40}")
+                prog = []
+                res = emb.resolve(rel, on_progress=lambda pct, msg: prog.append((pct, msg)))
+                self.assertTrue(res.success)
+                # Must have walked free -> mdat -> moov and pre-warmed EOF moov range
+                self.assertTrue(any(s >= moov_off and e <= total_size - 1 for s, e in recorded_ranges), recorded_ranges)
+                self.assertTrue(any("MP4" in msg for _, msg in prog), prog)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

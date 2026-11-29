@@ -6,6 +6,7 @@ Snapshots sys.modules and reloads target modules cleanly on exit.
 import contextlib
 import importlib
 import os
+import shutil
 import sys
 import tempfile
 import types
@@ -349,54 +350,55 @@ def _make_modules(env):
 @contextlib.contextmanager
 def install_kodi_stubs(reload=(), **env_kwargs):
     addon_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    with tempfile.TemporaryDirectory(prefix="s4k_test_") as tmp_dir:
-        env = Env(addon_root=addon_root, profile_dir=tmp_dir, **env_kwargs)
-        fakes = _make_modules(env)
+    tmp_dir = tempfile.mkdtemp(prefix="s4k_test_")
+    env = Env(addon_root=addon_root, profile_dir=tmp_dir, **env_kwargs)
+    fakes = _make_modules(env)
 
-        reload_names = tuple(reload)
-        evict_names = [
-            name for name in list(sys.modules.keys())
-            if name == "resources" or name.startswith("resources.lib.")
-        ]
-        all_saved_names = list(dict.fromkeys(list(STUB_MODULES) + list(reload_names) + evict_names))
-        saved_modules = {name: sys.modules.get(name) for name in all_saved_names}
-        parents = {}
-        saved_attrs = {}
-        for name in list(dict.fromkeys(list(reload_names) + evict_names)):
-            if "." in name:
-                pname, leaf = name.rsplit(".", 1)
-                parent = sys.modules.get(pname)
-                parents[name] = (parent, leaf)
-                saved_attrs[name] = getattr(parent, leaf, None) if parent is not None and hasattr(parent, leaf) else None
+    reload_names = tuple(reload)
+    evict_names = [
+        name for name in list(sys.modules.keys())
+        if name == "resources" or name.startswith("resources.lib.")
+    ]
+    all_saved_names = list(dict.fromkeys(list(STUB_MODULES) + list(reload_names) + evict_names))
+    saved_modules = {name: sys.modules.get(name) for name in all_saved_names}
+    parents = {}
+    saved_attrs = {}
+    for name in list(dict.fromkeys(list(reload_names) + evict_names)):
+        if "." in name:
+            pname, leaf = name.rsplit(".", 1)
+            parent = sys.modules.get(pname)
+            parents[name] = (parent, leaf)
+            saved_attrs[name] = getattr(parent, leaf, None) if parent is not None and hasattr(parent, leaf) else None
 
-        try:
-            sys.modules.update(fakes)
-            for name in evict_names:
-                if name.startswith("resources.lib."):
-                    sys.modules.pop(name, None)
-            for name in reload_names:
+    try:
+        sys.modules.update(fakes)
+        for name in evict_names:
+            if name.startswith("resources.lib."):
                 sys.modules.pop(name, None)
-            for name in list(parents.keys()):
-                parent, leaf = parents[name]
-                if parent is not None and hasattr(parent, leaf):
+        for name in reload_names:
+            sys.modules.pop(name, None)
+        for name in list(parents.keys()):
+            parent, leaf = parents[name]
+            if parent is not None and hasattr(parent, leaf):
+                delattr(parent, leaf)
+        reloaded = {name.rsplit(".", 1)[-1]: importlib.import_module(name) for name in reload_names}
+        yield types.SimpleNamespace(env=env, **reloaded)
+    finally:
+        for name in list(sys.modules.keys()):
+            if name.startswith("resources.lib.") and name not in saved_modules:
+                sys.modules.pop(name, None)
+        for name, orig in saved_modules.items():
+            if orig is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = orig
+        for name, (parent, leaf) in parents.items():
+            if parent is None:
+                continue
+            orig_attr = saved_attrs.get(name)
+            if orig_attr is None:
+                if hasattr(parent, leaf):
                     delattr(parent, leaf)
-            reloaded = {name.rsplit(".", 1)[-1]: importlib.import_module(name) for name in reload_names}
-            yield types.SimpleNamespace(env=env, **reloaded)
-        finally:
-            for name in list(sys.modules.keys()):
-                if name.startswith("resources.lib.") and name not in saved_modules:
-                    sys.modules.pop(name, None)
-            for name, orig in saved_modules.items():
-                if orig is None:
-                    sys.modules.pop(name, None)
-                else:
-                    sys.modules[name] = orig
-            for name, (parent, leaf) in parents.items():
-                if parent is None:
-                    continue
-                orig_attr = saved_attrs.get(name)
-                if orig_attr is None:
-                    if hasattr(parent, leaf):
-                        delattr(parent, leaf)
-                else:
-                    setattr(parent, leaf, orig_attr)
+            else:
+                setattr(parent, leaf, orig_attr)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
