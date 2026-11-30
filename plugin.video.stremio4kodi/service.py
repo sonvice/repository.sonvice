@@ -260,6 +260,28 @@ class PlaybackMonitor(xbmc.Player):
             log(f"Playback ended at {ratio*100:.1f}%, preserving resume position", level="info")
             self._save_position()
             self._scrobble("stop", ratio * 100.0)
+            # Detect premature HTTP stream drop (EOF well before end on full-length VOD >= 3 min)
+            if 0.0 < ratio < 0.85 and self._last_dur >= 180.0:
+                self._stop_engine_torrents()
+                try:
+                    ctx = self.cache.get("_playback_context") or {}
+                    dropped_hash = str(ctx.get("info_hash") or "").lower()
+                    if dropped_hash:
+                        self.cache.set("_dropped_stream_hash", dropped_hash, ttl=900)
+                except Exception:
+                    pass
+                pct_int = max(1, int(ratio * 100))
+                try:
+                    xbmcgui.Dialog().notification(
+                        "Corte de conexion en la fuente",
+                        f"Se interrumpio al {pct_int}%. Elige otro enlace para continuar.",
+                        xbmcgui.NOTIFICATION_WARNING,
+                        4500,
+                    )
+                except Exception:
+                    pass
+                if Config.reopen_streams_on_cancel():
+                    self._reopen_streams(auto_resume=True)
 
     def onPlayBackPaused(self):
         self._save_position()
@@ -494,7 +516,7 @@ class PlaybackMonitor(xbmc.Player):
         finally:
             self._auto_next_in_progress = False
 
-    def _reopen_streams(self):
+    def _reopen_streams(self, auto_resume: bool = False):
         """Reopen streams selection dialog after premature stop or cancellation."""
         if self.cache.get("_is_launching_playback"):
             return
@@ -536,6 +558,8 @@ class PlaybackMonitor(xbmc.Player):
                 f"&season={season}&episode={episode}"
                 f"&poster={quote(poster)}"
             )
+            if auto_resume:
+                url += "&skip_resume_prompt=true"
 
             log("Reopening streams list after stopped/cancelled playback", level="info")
             def _delayed_open():
@@ -650,8 +674,13 @@ class StremioService(xbmc.Monitor):
             pass
 
     def run(self):
-        # Initial cleanup and embedded engine bootstrap
+        # Initial cleanup, Kodi FileCache optimization, and embedded engine bootstrap
         if not self.waitForAbort(2):
+            try:
+                from resources.lib import dependencies
+                dependencies.ensure_kodi_stream_cache()
+            except Exception as exc:
+                log(f"Stream cache tune notice: {exc}", level="debug")
             self._start_embedded_engine_bg()
         if not self.waitForAbort(3):
             self._clean_abandoned_torrents()

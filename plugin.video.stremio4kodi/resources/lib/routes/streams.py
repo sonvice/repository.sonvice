@@ -320,6 +320,17 @@ def streams(router):
         failed_hashes = set()
         preferred_stream_idx = 0
 
+        dropped_hash = str(router.cache.get("_dropped_stream_hash") or "").lower()
+        if dropped_hash:
+            router.cache.delete("_dropped_stream_hash")
+            failed_hashes.add(dropped_hash)
+            for idx_s, s_item in enumerate(stream_list):
+                sh_item = str(s_item.get("infoHash") or s_item.get("info_hash") or "").lower()
+                if sh_item == dropped_hash:
+                    if idx_s + 1 < len(stream_list):
+                        preferred_stream_idx = idx_s + 1
+                    break
+
         while not compat.abort_requested():
             lang_filter = filter_cycle[filter_idx % len(filter_cycle)]
             next_lang = filter_cycle[(filter_idx + 1) % len(filter_cycle)]

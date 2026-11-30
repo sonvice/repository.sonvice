@@ -124,9 +124,9 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         return release.is_torrent
 
     def _ensure_started(self, on_progress=None, cancel_event=None) -> bool:
-        if self.is_alive(timeout=0.8):
-            return True
         if self._ensure_running_fn is not None:
+            if self.is_alive(timeout=0.8):
+                return True
             return bool(self._ensure_running_fn())
         profile_dir, cache_root = Config.embedded_engine_dirs()
 
@@ -137,6 +137,7 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
                 pct = min(24, max(10, 10 + int((done * 14) / total))) if total else 15
                 on_progress(pct, f"Descargando Motor Integrado ({done // 1024} KB)...")
 
+        # Always pass through supervisor.ensure_running so an already-running engine also receives speed tuning
         return get_supervisor().ensure_running(
             profile_dir=profile_dir,
             cache_root=cache_root,
@@ -181,16 +182,17 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
     def _probe_front_bytes(
         self,
         stream_url: str,
-        want_bytes: int = 131072,
-        max_wait_s: float = 22.0,
+        want_bytes: int = 262144,
+        max_wait_s: float = 24.0,
         on_progress=None,
         cancel_event=None,
     ) -> int:
         """
-        Verify container header bytes can be read before handing the URL to Kodi VideoPlayer,
+        Verify container header & initial video cushion before handing the URL to Kodi VideoPlayer,
         preventing 'CURLE_PARTIAL_FILE / error probing input format' on cold swarms.
         """
-        deadline = time.monotonic() + max_wait_s
+        start_ts = time.monotonic()
+        deadline = start_ts + max_wait_s
         got_bytes = 0
         self._last_header_sample = b""
         while got_bytes < want_bytes and time.monotonic() < deadline:
@@ -206,7 +208,7 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
                     },
                 )
                 with urllib.request.urlopen(req, timeout=remaining) as resp:
-                    chunk = resp.read(65536)
+                    chunk = resp.read(131072)
                     if chunk:
                         if len(self._last_header_sample) < 65536:
                             self._last_header_sample += chunk[: 65536 - len(self._last_header_sample)]
@@ -214,8 +216,15 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
                         if on_progress is not None:
                             pct = min(74, 58 + int((got_bytes * 16) / max(1, want_bytes)))
                             on_progress(pct, f"Cargando buffer inicial ({got_bytes // 1024} KB)...")
-                        if got_bytes >= 32768:
+                        # Healthy swarms buffer >= 192 KB quickly; slower swarms pass once >= 36 KB arrived after 4s
+                        if got_bytes >= 196608 or (got_bytes >= 36864 and (time.monotonic() - start_ts) >= 3.5):
                             return got_bytes
+                        # Small test payloads where entire response was smaller than 192 KB
+                        cr = str(resp.headers.get("Content-Range") or "")
+                        if "/" in cr:
+                            tot_s = cr.rsplit("/", 1)[-1].strip()
+                            if tot_s.isdigit() and got_bytes >= int(tot_s):
+                                return got_bytes
             except urllib.error.HTTPError as he:
                 if he.code in (404, 410):
                     return 0
@@ -223,7 +232,7 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
                 pass
             if cancel_event is not None and cancel_event.is_set():
                 return got_bytes
-            self._sleep(0.4)
+            self._sleep(0.35)
         return got_bytes
 
     @staticmethod
@@ -395,6 +404,39 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
             cancel_event=cancel_event,
         )
 
+    def _warm_resume_offset(
+        self,
+        stream_url: str,
+        file_length: int,
+        resume_ratio,
+        max_wait_s: float = 10.0,
+        on_progress=None,
+        cancel_event=None,
+    ) -> None:
+        """Pre-warm pieces around target resume offset so immediate seekTime() does not stall cold."""
+        try:
+            ratio = float(resume_ratio or 0.0)
+        except (TypeError, ValueError):
+            return
+        if ratio <= 0.01 or ratio >= 0.96 or file_length <= 2 * 1024 * 1024:
+            return
+        target_off = max(0, min(file_length - 524288, int(file_length * ratio)))
+        if on_progress is not None:
+            on_progress(82, "Preparando posicion de reanudacion...")
+        deadline = time.monotonic() + max_wait_s
+        self._warm_range_span(
+            stream_url,
+            target_off,
+            524288,
+            file_length,
+            deadline,
+            "Preparando punto de reanudacion",
+            base_pct=82,
+            span_pct=3,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+
     def _remove_torrent(self, info_hash: str) -> None:
         get_supervisor().remove_torrent(info_hash, server_url=self.base_url)
 
@@ -488,6 +530,17 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
             stream_url,
             file_length=file_length,
             header_bytes=getattr(self, "_last_header_sample", b""),
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+        if _cancelled():
+            self._remove_torrent(info_hash)
+            return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
+
+        self._warm_resume_offset(
+            stream_url,
+            file_length=file_length,
+            resume_ratio=extra_meta.get("resume_ratio"),
             on_progress=on_progress,
             cancel_event=cancel_event,
         )

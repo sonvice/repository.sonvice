@@ -8,6 +8,7 @@ Pure Python (zero xbmc* imports).
 import ipaddress
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -214,10 +215,14 @@ class LibraryServer:
 class EmbeddedEngineSupervisor:
     """Coordinates installation, startup, health checks, and shutdown of rivulet-engine."""
 
+    MIN_FREE_DISK_FOR_FILE_CACHE = int(1.5 * 1024 * 1024 * 1024)  # 1.5 GiB
+    DEFAULT_DISK_CACHE_LIMIT = 2 * 1024 * 1024 * 1024             # 2 GiB cap
+
     def __init__(self):
         self._lock = threading.Lock()
         self._runner = None
         self._last_error = ""
+        self._tuned_urls = set()
 
     @property
     def last_error(self) -> str:
@@ -227,15 +232,72 @@ class EmbeddedEngineSupervisor:
     def is_running(self) -> bool:
         return self._runner is not None and self._runner.running
 
-    def _build_env(self, cache_root: str, memory_cache_mb: int = 48):
+    @classmethod
+    def select_storage_policy(cls, cache_root: str, memory_cache_mb: int = 96) -> tuple:
+        """
+        Decide between disk-backed piece cache (preferred on 1-2 GB RAM TV-Boxes when >=1.5 GiB
+        temp storage is free so downloaded pieces are never evicted mid-movie) and pure-RAM ring
+        cache (fallback for near-full flash devices like 8 GB sticks).
+        Returns `(use_ram_only: bool, disk_cache_bytes: int, ram_cache_bytes: int)`.
+        """
+        ram_bytes = max(64, int(memory_cache_mb or 96)) * 1024 * 1024
+        if cache_root:
+            try:
+                os.makedirs(cache_root, exist_ok=True)
+                free_bytes = shutil.disk_usage(cache_root).free
+                if free_bytes >= cls.MIN_FREE_DISK_FOR_FILE_CACHE:
+                    disk_cap = min(
+                        cls.DEFAULT_DISK_CACHE_LIMIT,
+                        max(512 * 1024 * 1024, int(free_bytes * 0.35)),
+                    )
+                    return False, disk_cap, ram_bytes
+            except OSError:
+                pass
+        return True, 0, ram_bytes
+
+    def _build_env(self, cache_root: str, memory_cache_mb: int = 96):
+        use_ram_only, _disk_cap, ram_bytes = self.select_storage_policy(cache_root, memory_cache_mb)
         env = {
             "RIVULET_DISABLE_WEBTORRENT": "true",
             "RIVULET_TORRENT_IDLE_TIMEOUT": "180",
-            "RIVULET_MEMORY_CACHE_SIZE": str(max(16, int(memory_cache_mb or 48)) * 1024 * 1024),
         }
+        if use_ram_only:
+            env["RIVULET_MEMORY_CACHE_SIZE"] = str(ram_bytes)
         if cache_root:
             env["RIVULET_CACHE_ROOT"] = cache_root
         return env
+
+    def tune_engine_settings(self, base_url: str, disk_cache_bytes: int = DEFAULT_DISK_CACHE_LIMIT, timeout: float = 2.0) -> bool:
+        """
+        Lift rivulet-engine's conservative 2.5 MB/s soft / 3.5 MB/s hard download throttle
+        and increase peer/request limits so 1080p/4K streams and resume seeks never starve.
+        """
+        base = (base_url or DEFAULT_EMBEDDED_URL).rstrip("/")
+        if not base:
+            return False
+        payload = json.dumps({
+            "btDownloadSpeedSoftLimit": 33554432,  # 32 MiB/s
+            "btDownloadSpeedHardLimit": 67108864,  # 64 MiB/s
+            "btMaxConnections": 100,
+            "btMinPeersForStable": 5,
+            "btRequestTimeout": 10000,
+            "cacheSize": max(0, int(disk_cache_bytes)),
+        }).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                f"{base}/settings",
+                data=payload,
+                headers={"User-Agent": "Kodi", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp.read(256)
+                if 200 <= resp.status < 300:
+                    self._tuned_urls.add(base)
+                    return True
+        except Exception as exc:
+            log(f"Embedded engine tuning notice: {exc}", level="debug")
+        return False
 
     def ensure_running(
         self,
@@ -244,22 +306,30 @@ class EmbeddedEngineSupervisor:
         addon_id: str,
         server_url: str = DEFAULT_EMBEDDED_URL,
         download_if_missing: bool = True,
-        memory_cache_mb: int = 48,
+        memory_cache_mb: int = 96,
         wait_ready_secs: float = 8.0,
         progress_cb=None,
     ) -> bool:
         base = (server_url or DEFAULT_EMBEDDED_URL).rstrip("/")
+        app_path = cache_root or (os.path.join(profile_dir, "embedded_engine_data") if profile_dir else "")
+        _ram_only, disk_cap, _ram_b = self.select_storage_policy(app_path, memory_cache_mb)
+
         if probe_alive(base, timeout=0.8):
+            if base not in self._tuned_urls:
+                self.tune_engine_settings(base, disk_cache_bytes=disk_cap)
             return True
 
         with self._lock:
             if probe_alive(base, timeout=0.8):
+                if base not in self._tuned_urls:
+                    self.tune_engine_settings(base, disk_cache_bytes=disk_cap)
                 return True
 
             if self.is_running:
                 deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline:
                     if probe_alive(base, timeout=0.5):
+                        self.tune_engine_settings(base, disk_cache_bytes=disk_cap)
                         return True
                     time.sleep(0.25)
 
@@ -287,7 +357,6 @@ class EmbeddedEngineSupervisor:
                 bin_path = bin_path or resolve_binary(dest_dir)
                 lib_path = lib_path or resolve_library(dest_dir)
 
-            app_path = cache_root or os.path.join(profile_dir, "embedded_engine_data")
             log_path = os.path.join(profile_dir, "embedded_engine.log")
             extra_env = self._build_env(cache_root=app_path, memory_cache_mb=memory_cache_mb)
 
@@ -320,14 +389,18 @@ class EmbeddedEngineSupervisor:
             while time.monotonic() < deadline:
                 if probe_alive(base, timeout=0.6):
                     self._last_error = ""
-                    log(f"Embedded engine online at {base}", level="info")
+                    self.tune_engine_settings(base, disk_cache_bytes=disk_cap)
+                    log(f"Embedded engine online at {base} (ram_only={_ram_only}, disk_cap={disk_cap})", level="info")
                     return True
                 if not self.is_running:
                     break
                 time.sleep(0.25)
 
             self._last_error = "Motor Integrado no respondio a tiempo"
-            return probe_alive(base, timeout=0.6)
+            alive = probe_alive(base, timeout=0.6)
+            if alive:
+                self.tune_engine_settings(base, disk_cache_bytes=disk_cap)
+            return alive
 
     def remove_torrent(self, info_hash: str, server_url: str = DEFAULT_EMBEDDED_URL) -> bool:
         if not info_hash:

@@ -416,6 +416,7 @@ class TorrentResolver:
                     extra={
                         "season": stream.get("_season"),
                         "episode": stream.get("_episode"),
+                        "resume_ratio": stream.get("_resume_ratio"),
                     },
                 )
             elif hasattr(stream, "info_hash"):

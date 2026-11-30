@@ -760,6 +760,75 @@ class TestPhase3UX(unittest.TestCase):
             self.assertIn("[SIN RESPUESTA]", ctx.env.select_dialogs[1][1][1])
             r.cache.close()
 
+    def test_kodi_stream_cache_tuning_and_premature_eof_recovery(self):
+        import importlib
+        import xml.etree.ElementTree as ET
+
+        # 1. Kodi 20 (e.g. CoreELEC 20.5): upgrades <buffermode>1</buffermode> -> 0 while preserving user memorysize
+        with install_kodi_stubs(
+            reload=(
+                "resources.lib.compat",
+                "resources.lib.config",
+                "resources.lib.cache",
+                "resources.lib.dependencies",
+                "resources.lib.ui",
+                "resources.lib.router",
+                "resources.lib.routes.streams",
+            ),
+            kodi_version="20.5 (20.5.0)",
+            settings={"elementum_auto_config": "true", "reopen_streams_on_cancel": "true"},
+            select_choices=[-1],
+        ) as ctx:
+            adv_path = os.path.join(ctx.env.profile_dir, "advancedsettings.xml")
+            with open(adv_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '<advancedsettings version="1.0"><cache><buffermode>1</buffermode>'
+                    '<memorysize>62914560</memorysize><readfactor>20</readfactor></cache></advancedsettings>'
+                )
+            self.assertTrue(ctx.dependencies.ensure_kodi_stream_cache())
+            root = ET.parse(adv_path).getroot()
+            self.assertEqual(root.findtext("cache/buffermode"), "0")
+            self.assertEqual(root.findtext("cache/memorysize"), "62914560")
+
+            # 2. Premature EOF at 5% marks dropped hash, notifies user, and reopens streams on next healthy link
+            srv_mod = importlib.import_module("service")
+            importlib.reload(srv_mod)
+
+            r = ctx.router.Router()
+            r.cache.set(
+                "_playback_context",
+                {
+                    "content_id": "tt9213874",
+                    "media_type": "movie",
+                    "title": "Breeder",
+                    "info_hash": "8" * 40,
+                },
+                ttl=3600,
+            )
+            mon = srv_mod.PlaybackMonitor(r.cache)
+            mon._last_pos = 300.0
+            mon._last_dur = 6000.0
+            mon.onPlayBackEnded()
+            time.sleep(0.05)
+
+            self.assertEqual(r.cache.get("_dropped_stream_hash"), "8" * 40)
+            self.assertTrue(any("5%" in str(n) for n in ctx.env.notifications), ctx.env.notifications)
+            self.assertTrue(any("skip_resume_prompt=true" in cmd for cmd in ctx.env.builtins), ctx.env.builtins)
+
+            # Opening streams automatically flags "8"*40 and preselects Stream #2 (index 2)
+            r.cache.set(
+                "streams_v3_tt9213874_movie",
+                [
+                    {"title": "Unstable.1080p", "name": "Torrentio", "infoHash": "8" * 40},
+                    {"title": "Stable.1080p", "name": "Torrentio", "infoHash": "9" * 40},
+                ],
+                ttl=3600,
+            )
+            r.dispatch(["plugin://plugin.video.stremio4kodi/", "35", "?action=streams&imdb_id=tt9213874&media_type=movie&title=Breeder&skip_resume_prompt=true"])
+            self.assertEqual(ctx.env.select_preselects[-1], 2)
+            self.assertIn("[SIN RESPUESTA]", ctx.env.select_dialogs[-1][1][1])
+            r.cache.close()
+
 
 if __name__ == "__main__":
     unittest.main()

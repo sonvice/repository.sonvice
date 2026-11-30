@@ -482,6 +482,96 @@ class TestEmbeddedEngine(unittest.TestCase):
              patch.object(binary, "_is_32bit_userspace", return_value=False):
             self.assertEqual(binary.platform_key(), ("Linux", "arm64"))
 
+    def test_storage_policy_speed_tuning_and_resume_offset_warming(self):
+        from collections import namedtuple
+        from resources.lib.engine import runtime
+
+        _Usage = namedtuple("usage", ["total", "used", "free"])
+        sup = runtime.EmbeddedEngineSupervisor()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # >= 1.5 GiB free -> disk piece cache (RIVULET_MEMORY_CACHE_SIZE omitted so pieces don't evict mid-movie)
+            with patch("shutil.disk_usage", return_value=_Usage(16 * 1024**3, 10 * 1024**3, 6 * 1024**3)):
+                env_disk = sup._build_env(tmp, memory_cache_mb=48)
+                self.assertNotIn("RIVULET_MEMORY_CACHE_SIZE", env_disk)
+
+            # < 1.5 GiB free -> RAM ring cache with >= 64 MiB floor
+            with patch("shutil.disk_usage", return_value=_Usage(8 * 1024**3, 7 * 1024**3, 500 * 1024**2)):
+                env_ram = sup._build_env(tmp, memory_cache_mb=48)
+                self.assertIn("RIVULET_MEMORY_CACHE_SIZE", env_ram)
+                self.assertGreaterEqual(int(env_ram["RIVULET_MEMORY_CACHE_SIZE"]), 64 * 1024 * 1024)
+
+        tuned_payloads = []
+        requested_ranges = []
+        file_len = 10_000_000
+
+        class _TuneAndResumeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b"{}"
+                if self.path == "/settings":
+                    tuned_payloads.append(json.loads(body.decode("utf-8")))
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"success":true}')
+                    return
+                resp = json.dumps({"files": [{"path": "Film.2026.1080p.mkv", "length": file_len}]}).encode("utf-8")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def do_GET(self):
+                if self.path == "/heartbeat":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"success":true}')
+                    return
+                rng = self.headers.get("Range", "bytes=0-262143").replace("bytes=", "")
+                s_str, e_str = rng.split("-", 1)
+                start = int(s_str)
+                end = min(file_len - 1, int(e_str) if e_str else file_len - 1)
+                requested_ranges.append((start, end))
+                chunk = b"M" * (end - start + 1)
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_len}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TuneAndResumeHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            self.assertTrue(sup.tune_engine_settings(base_url, disk_cache_bytes=2 * 1024**3))
+            self.assertEqual(len(tuned_payloads), 1)
+            self.assertGreaterEqual(tuned_payloads[0]["btDownloadSpeedSoftLimit"], 33554432)
+
+            with install_kodi_stubs(
+                reload=("resources.lib.compat", "resources.lib.config", "resources.lib.mediacore.playback.embedded"),
+                settings={"torrent_engine": "Integrado", "embedded_engine_url": base_url},
+            ) as ctx:
+                from resources.lib.mediacore.models import StreamRelease
+
+                emb = ctx.embedded.EmbeddedEngineProvider(base_url=base_url, ensure_running_fn=lambda: True, sleep_fn=lambda _s: None)
+                rel = StreamRelease(
+                    title="Film MKV",
+                    info_hash="e" * 40,
+                    url=f"magnet:?xt=urn:btih:{'e' * 40}",
+                    extra={"resume_ratio": 0.4},
+                )
+                res = emb.resolve(rel)
+                self.assertTrue(res.success)
+                expected_resume_off = int(file_len * 0.4)
+                self.assertTrue(any(s == expected_resume_off for s, _e in requested_ranges), requested_ranges)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

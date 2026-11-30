@@ -485,6 +485,8 @@ def launch_stream(router, stream, imdb_id, media_type, title, skip_resume_prompt
                 stream["_season"] = router.params.get("season")
             if router.params.get("episode") and not stream.get("_episode"):
                 stream["_episode"] = router.params.get("episode")
+            if chosen_pos is not None and chosen_pos > 30 and saved_dur and saved_dur > chosen_pos:
+                stream["_resume_ratio"] = round(float(chosen_pos) / float(saved_dur), 4)
 
         def _resolve_with_callbacks(on_progress=None, cancel_event=None):
             try:
@@ -594,6 +596,11 @@ def launch_stream(router, stream, imdb_id, media_type, title, skip_resume_prompt
         season = context.get("season", "")
         episode = context.get("episode", "")
         show_title = context.get("series_title", "")
+        if isinstance(stream, dict):
+            sh = str(stream.get("infoHash") or stream.get("info_hash") or "").lower()
+            if sh:
+                context["info_hash"] = sh
+        router.cache.delete("_dropped_stream_hash")
 
         router.cache.set("_playback_context", context, ttl=7200)
         router.cache.set("_last_played_url", playable_url, ttl=7200)

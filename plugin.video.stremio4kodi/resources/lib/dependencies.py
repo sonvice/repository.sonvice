@@ -288,6 +288,117 @@ def ensure_kodi_settings_for_elementum():
         log(f"Notice setting JSON-RPC values: {e}", level="debug")
 
 
+def ensure_kodi_stream_cache() -> bool:
+    """
+    Ensure Kodi's CFileCache buffers localhost (`127.0.0.1:11470`) and LAN streams on every
+    device (1-2 GB RAM CoreELEC/FireStick/TV-Boxes as well as PCs), preventing premature
+    `eof reading from demuxer` drops on temporary P2P speed dips:
+      - Kodi 21+: upgrades `filecache.buffermode` (0/1/2 -> 4) and `filecache.memorysize` (<=20 -> 64 MB) via JSON-RPC.
+      - Kodi 19/20: ensures `<cache><buffermode>0</buffermode></cache>` in `special://profile/advancedsettings.xml`
+        without overwriting existing user `<memorysize>` or other tags.
+    """
+    if not Config.elementum_auto_config():
+        return False
+
+    from resources.lib import compat
+    major = compat.kodi_major_version()
+
+    if major >= 21:
+        changed = False
+        try:
+            r_mode = xbmc.executeJSONRPC(
+                '{"jsonrpc":"2.0","method":"Settings.GetSettingValue","params":{"setting":"filecache.buffermode"},"id":10}'
+            )
+            mode_val = (json.loads(r_mode) if r_mode else {}).get("result", {}).get("value")
+            if isinstance(mode_val, int) and mode_val in (0, 1, 2):
+                xbmc.executeJSONRPC(
+                    '{"jsonrpc":"2.0","method":"Settings.SetSettingValue","params":{"setting":"filecache.buffermode","value":4},"id":11}'
+                )
+                changed = True
+
+            r_mem = xbmc.executeJSONRPC(
+                '{"jsonrpc":"2.0","method":"Settings.GetSettingValue","params":{"setting":"filecache.memorysize"},"id":12}'
+            )
+            mem_val = (json.loads(r_mem) if r_mem else {}).get("result", {}).get("value")
+            if isinstance(mem_val, int) and 0 < mem_val <= 20:
+                xbmc.executeJSONRPC(
+                    '{"jsonrpc":"2.0","method":"Settings.SetSettingValue","params":{"setting":"filecache.memorysize","value":64},"id":13}'
+                )
+                changed = True
+            if changed:
+                log("Optimized Kodi 21+ filecache settings (buffermode=4, memorysize>=64MB)", level="info")
+        except Exception as exc:
+            log(f"Kodi 21+ filecache check notice: {exc}", level="debug")
+        return changed
+
+    # Kodi 19 / 20 (e.g. CoreELEC 20.5 Nexus): buffermode=0 buffers 127.0.0.1 and LAN
+    try:
+        import xml.etree.ElementTree as ET
+
+        profile_root = compat.translate_path("special://profile/")
+        if not profile_root:
+            return False
+        os.makedirs(profile_root, exist_ok=True)
+        adv_path = os.path.join(profile_root, "advancedsettings.xml")
+
+        if os.path.isfile(adv_path):
+            tree = ET.parse(adv_path)
+            root = tree.getroot()
+            cache_el = root.find("cache")
+            if cache_el is None:
+                cache_el = ET.SubElement(root, "cache")
+            bm_el = cache_el.find("buffermode")
+            if bm_el is None:
+                bm_el = ET.SubElement(cache_el, "buffermode")
+                bm_el.text = "0"
+                changed = True
+            elif (bm_el.text or "").strip() in ("1", "2", "3"):
+                bm_el.text = "0"
+                changed = True
+            else:
+                changed = False
+
+            if cache_el.find("memorysize") is None:
+                ms_el = ET.SubElement(cache_el, "memorysize")
+                ms_el.text = "41943040"  # 40 MiB (safe on 1.5-2 GB RAM TV-Boxes)
+                changed = True
+            if cache_el.find("readfactor") is None:
+                rf_el = ET.SubElement(cache_el, "readfactor")
+                rf_el.text = "15"
+                changed = True
+
+            if changed:
+                tmp_adv = adv_path + ".tmp"
+                tree.write(tmp_adv, encoding="utf-8", xml_declaration=False)
+                os.replace(tmp_adv, adv_path)
+                log("Updated Kodi 19/20 advancedsettings.xml <buffermode>0</buffermode> for localhost buffering", level="info")
+            return changed
+
+        # Create minimal, 2 GB-RAM-safe advancedsettings.xml when absent
+        default_xml = (
+            '<advancedsettings version="1.0">\n'
+            '  <cache>\n'
+            '    <buffermode>0</buffermode>\n'
+            '    <memorysize>41943040</memorysize>\n'
+            '    <readfactor>15</readfactor>\n'
+            '  </cache>\n'
+            '  <network>\n'
+            '    <curlclienttimeout>45</curlclienttimeout>\n'
+            '    <curllowspeedtime>45</curllowspeedtime>\n'
+            '  </network>\n'
+            '</advancedsettings>\n'
+        )
+        tmp_adv = adv_path + ".tmp"
+        with open(tmp_adv, "w", encoding="utf-8") as fh:
+            fh.write(default_xml)
+        os.replace(tmp_adv, adv_path)
+        log("Created Kodi 19/20 advancedsettings.xml with <buffermode>0</buffermode> (40 MiB cache)", level="info")
+        return True
+    except Exception as exc:
+        log(f"Kodi 19/20 advancedsettings cache check notice: {exc}", level="debug")
+        return False
+
+
 def check_jsonrpc_port():
     """Checks if Kodi's JSON-RPC server is reachable on port 9090."""
     try:
