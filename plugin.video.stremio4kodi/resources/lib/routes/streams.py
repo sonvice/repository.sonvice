@@ -120,6 +120,9 @@ def _releases_to_stream_dicts(releases):
         s_dict["_seeds"] = rel.seeds
         s_dict["size"] = rel.size_formatted
         s_dict["_size"] = rel.size_formatted
+        extra_trs = rel.extra_trackers() if hasattr(rel, "extra_trackers") else []
+        if extra_trs and not s_dict.get("sources"):
+            s_dict["sources"] = [f"tracker:{t}" for t in extra_trs]
         streams_list.append(s_dict)
     return streams_list
 
@@ -147,7 +150,14 @@ def _resolve_tmdb_meta_for_streams(router, imdb_id, tmdb_id, media_type, title, 
     elif media_type == "series" and season and episode and ":" not in resolved_imdb:
         resolved_imdb = f"{resolved_imdb}:{season}:{episode}"
 
-    if tmdb_id and (not resolved_orig or resolved_orig == title):
+    need_orig_lookup = bool(
+        tmdb_id
+        and (
+            not resolved_orig
+            or (not resolved_imdb or not resolved_imdb.startswith("tt"))
+        )
+    )
+    if need_orig_lookup:
         try:
             item_details, _ = router.tmdb.get_details("movie" if media_type == "movie" else "tv", tmdb_id)
             if item_details:
@@ -187,7 +197,7 @@ def streams(router):
 
     refresh = router.params.get("refresh") == "true"
     rank_sig = (
-        f"4.3.6:{Config.torrent_sort()}:{','.join(Config.priority_languages())}:"
+        f"4.6.2:{Config.torrent_sort()}:{','.join(Config.priority_languages())}:"
         f"{Config.spanish_filter_mode()}:{Config.spanish_variant()}"
     )
     stored_sig = router.cache.get("_s4k_rank_sig")
@@ -251,12 +261,15 @@ def streams(router):
                 clean_tmdb = tmdb_id if str(tmdb_id).isdigit() else None
                 m_type = "series" if media_type == "series" else "movie"
 
+                raw_year = router.params.get("year")
                 item = MediaItem(
                     media_type=m_type,
                     title=title or res_orig or "Media",
+                    year=int(str(raw_year)[:4]) if raw_year and str(raw_year)[:4].isdigit() else None,
                     ids={"imdb": clean_tt, "tmdb": clean_tmdb},
                     season=int(season) if season and str(season).isdigit() else None,
                     episode=int(episode) if episode and str(episode).isdigit() else None,
+                    raw_data={"original_title": res_orig or original_title or title},
                 )
                 releases = MediaCore().get_streams(item, on_progress=reporter.set)
                 return _releases_to_stream_dicts(releases)

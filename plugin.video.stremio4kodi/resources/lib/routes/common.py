@@ -613,6 +613,7 @@ def launch_stream(router, stream, imdb_id, media_type, title, skip_resume_prompt
                     "infoHash",
                     "fileIdx",
                     "url",
+                    "sources",
                     "_season",
                     "_episode",
                     "_debrid_cached",

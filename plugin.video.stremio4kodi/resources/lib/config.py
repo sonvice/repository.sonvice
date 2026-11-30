@@ -34,10 +34,12 @@ class Config(metaclass=_LazyPathMeta):
         "https://v3-cinemeta.strem.io",
         "https://94c8cb9f702d-tmdb-addon.baby-beamup.club",
         "https://torrentio.strem.fun",
-        "https://cometa.stremx.net",
         "https://peerflix.mov",
         "https://mediafusion.elfhosted.com",
     ]
+
+    # Legacy dead public endpoints automatically pruned from saved settings
+    DEAD_ADDON_HOSTS = ("cometa.stremx.net",)
 
     # ── Stremio ────────────────────────────────────────────
     @staticmethod
@@ -65,13 +67,15 @@ class Config(metaclass=_LazyPathMeta):
         else:
             urls = list(Config.DEFAULT_ADDON_URLS)
 
-        if custom_comet:
-            urls = [u for u in urls if "cometa.stremx.net" not in u]
-            if custom_comet not in urls:
-                urls.insert(0, custom_comet)
-        else:
-            if urls and not any("comet" in u.lower() for u in urls):
-                urls.append("https://cometa.stremx.net")
+        urls = [
+            u for u in urls
+            if not any(dead in u.lower() for dead in Config.DEAD_ADDON_HOSTS)
+        ]
+
+        if custom_comet and not any(dead in custom_comet.lower() for dead in Config.DEAD_ADDON_HOSTS):
+            norm_comet = custom_comet.rstrip("/")
+            if norm_comet not in urls:
+                urls.insert(0, norm_comet)
 
         return urls
 

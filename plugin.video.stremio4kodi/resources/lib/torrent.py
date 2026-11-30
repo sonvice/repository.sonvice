@@ -417,6 +417,7 @@ class TorrentResolver:
                         "season": stream.get("_season"),
                         "episode": stream.get("_episode"),
                         "resume_ratio": stream.get("_resume_ratio"),
+                        "sources": stream.get("sources") if isinstance(stream.get("sources"), list) else [],
                     },
                 )
             elif hasattr(stream, "info_hash"):

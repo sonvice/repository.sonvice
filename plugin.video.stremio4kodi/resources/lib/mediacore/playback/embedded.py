@@ -149,7 +149,7 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         )
 
     def _create_torrent(self, info_hash: str, trackers: list, total_budget_s: float = 28.0, cancel_event=None) -> Optional[dict]:
-        """Call POST /{infoHash}/create to attach torrent + wait briefly for file metadata."""
+        """Call POST /{infoHash}/create to attach torrent + wait for file metadata."""
         url = f"{self.base_url}/{info_hash}/create"
         sources = [f"dht:{info_hash}"] + [f"tracker:{tr}" for tr in trackers]
         payload = json.dumps({
@@ -160,7 +160,8 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         while time.monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 return None
-            remaining = max(2.0, min(6.0, deadline - time.monotonic()))
+            # Allow up to 18s per request so Go's r.Context() is not cancelled mid-ut_metadata handshake
+            remaining = max(2.0, min(18.0, deadline - time.monotonic()))
             try:
                 req = urllib.request.Request(
                     url,
@@ -483,8 +484,9 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         if _cancelled():
             return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
 
-        trackers = extract_magnet_trackers(uri)
         extra_meta = getattr(release, "extra", {}) or {}
+        extra_trs = release.extra_trackers() if hasattr(release, "extra_trackers") else []
+        trackers = _normalize_trackers(list(extra_trs) + extract_magnet_trackers(uri))
         req_season = extra_meta.get("season")
         req_episode = extra_meta.get("episode")
 

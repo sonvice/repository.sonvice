@@ -58,7 +58,7 @@
     <category label="Comet &amp; Stremio (Avanzado)">
         <setting id="action_manage_addons" type="action" label="Gestor de Addons Stremio (Activar / Ordenar / QR)..." action="RunPlugin(plugin://plugin.video.stremio4kodi/?action=manage_stremio_addons)"/>
         <setting id="comet_custom_manifest" type="text" label="URL Manifest Comet personalizada (ej: https://.../manifest.json)" default=""/>
-        <setting id="stremio_addons" type="text" label="Addons Stremio adicionales (separados con ;;)" default="https://v3-cinemeta.strem.io;;https://94c8cb9f702d-tmdb-addon.baby-beamup.club;;https://torrentio.strem.fun;;https://cometa.stremx.net;;https://peerflix.mov;;https://mediafusion.elfhosted.com"/>
+        <setting id="stremio_addons" type="text" label="Addons Stremio adicionales (separados con ;;)" default="https://v3-cinemeta.strem.io;;https://94c8cb9f702d-tmdb-addon.baby-beamup.club;;https://torrentio.strem.fun;;https://peerflix.mov;;https://mediafusion.elfhosted.com"/>
         <setting id="disabled_stremio_addons" type="text" label="Addons Stremio desactivados" default="" visible="false"/>
         <setting id="stremio_timeout" type="slider" label="Timeout de peticiones (segundos)" default="10" range="3,1,30" option="int"/>
         <setting id="stremio_parallel" type="bool" label="Consultas en paralelo a los addons" default="true"/>

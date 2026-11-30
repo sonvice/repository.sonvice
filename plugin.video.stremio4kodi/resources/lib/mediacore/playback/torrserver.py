@@ -7,6 +7,8 @@ Priority engine for low-resource devices (Android TV, TV Boxes, FireStick).
 import json
 import re
 import socket
+import time
+import urllib.error
 import urllib.request
 import urllib.parse
 from typing import Optional
@@ -22,7 +24,69 @@ class TorrServerProvider(BasePlaybackProvider):
     priority = 1  # Primary engine
 
     def __init__(self, sleep_fn=None):
-        self._sleep = sleep_fn
+        self._sleep = sleep_fn or time.sleep
+
+    def _remove_torrent(self, base_api_url: str, headers: dict, info_hash: str) -> None:
+        if not info_hash:
+            return
+        try:
+            rem_payload = json.dumps({"action": "rem", "hash": info_hash}).encode("utf-8")
+            req = urllib.request.Request(f"{base_api_url}/torrents", data=rem_payload, headers=headers)
+            with urllib.request.urlopen(req, timeout=1.5) as _resp:
+                pass
+        except Exception:
+            pass
+
+    def _probe_front_bytes(
+        self,
+        stream_url: str,
+        auth_header: Optional[str] = None,
+        want_bytes: int = 65536,
+        max_wait_s: float = 18.0,
+        on_progress=None,
+        cancel_event=None,
+    ) -> int:
+        """
+        Verify TorrServer is actually delivering initial bytes before handing the HTTP URL
+        to Kodi CVideoPlayer (preventing CCurlFile::Stat from freezing Kodi UI for 60s x 3).
+        """
+        deadline = time.monotonic() + max_wait_s
+        got_bytes = 0
+        while got_bytes < want_bytes and time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return got_bytes
+            remaining = max(2.0, min(6.0, deadline - time.monotonic()))
+            hdrs = {
+                "User-Agent": "Kodi",
+                "Range": f"bytes={got_bytes}-{want_bytes - 1}",
+            }
+            if auth_header:
+                hdrs["Authorization"] = auth_header
+            try:
+                req = urllib.request.Request(stream_url, headers=hdrs)
+                with urllib.request.urlopen(req, timeout=remaining) as resp:
+                    chunk = resp.read(65536)
+                    if chunk:
+                        got_bytes += len(chunk)
+                        if on_progress is not None:
+                            pct = min(82, 62 + int((got_bytes * 20) / max(1, want_bytes)))
+                            on_progress(pct, f"Cargando buffer TorrServer ({got_bytes // 1024} KB)...")
+                        if got_bytes >= 32768:
+                            return got_bytes
+                        cr = str(resp.headers.get("Content-Range") or "")
+                        if "/" in cr:
+                            tot_s = cr.rsplit("/", 1)[-1].strip()
+                            if tot_s.isdigit() and got_bytes >= int(tot_s):
+                                return got_bytes
+            except urllib.error.HTTPError as he:
+                if he.code in (404, 410):
+                    return 0
+            except Exception:
+                pass
+            if cancel_event is not None and cancel_event.is_set():
+                return got_bytes
+            self._sleep(0.35)
+        return got_bytes
 
     @property
     def host(self) -> str:
@@ -173,20 +237,22 @@ class TorrServerProvider(BasePlaybackProvider):
         req_season = extra_meta.get("season")
         req_episode = extra_meta.get("episode")
 
-        # File check from TorrServer (up to 32 attempts x 250ms = 8s max, breaks immediately once ready)
+        # File check from TorrServer (up to 64 attempts x 300ms = ~19s max, breaks immediately once ready)
+        got_metadata = False
         if info_hash:
-            _prog(45, "Obteniendo archivos desde TorrServer...")
+            _prog(35, "Conectando con semillas y metadatos en TorrServer...")
             get_payload = json.dumps({"action": "get", "hash": info_hash}).encode("utf-8")
-            import time
-            for _ in range(32):
+            for attempt in range(64):
                 if cancel_event is not None and cancel_event.is_set():
+                    self._remove_torrent(base_api_url, headers, info_hash)
                     return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
                 try:
                     req = urllib.request.Request(f"{base_api_url}/torrents", data=get_payload, headers=headers)
-                    with urllib.request.urlopen(req, timeout=1.0) as resp:
+                    with urllib.request.urlopen(req, timeout=1.5) as resp:
                         data = json.loads(resp.read().decode())
                         file_stats = data.get("file_stats") or []
                         if file_stats:
+                            got_metadata = True
                             if file_idx is not None and isinstance(file_idx, int) and 0 <= file_idx < len(file_stats):
                                 best_id = file_stats[file_idx].get("id")
                                 chosen_filename = file_stats[file_idx].get("path", "").replace("\\", "/").split("/")[-1]
@@ -212,10 +278,19 @@ class TorrServerProvider(BasePlaybackProvider):
                             break
                 except Exception:
                     pass
-                if self._sleep is not None:
-                    self._sleep(0.25)
-                else:
-                    time.sleep(0.25)
+                if attempt % 8 == 7:
+                    _prog(min(58, 36 + (attempt // 3)), "Buscando semillas activas en TorrServer...")
+                self._sleep(0.3)
+
+            if not got_metadata:
+                self._remove_torrent(base_api_url, headers, info_hash)
+                return PlaybackResult(
+                    success=False,
+                    provider=self.name,
+                    title=release.title,
+                    error="Torrent sin metadatos o sin semillas activas en TorrServer",
+                    stalled=True,
+                )
 
         if best_id is None:
             if file_idx is not None and isinstance(file_idx, int):
@@ -233,8 +308,30 @@ class TorrServerProvider(BasePlaybackProvider):
         encoded_filename = urllib.parse.quote(chosen_filename)
         encoded_link = urllib.parse.quote(uri or f"magnet:?xt=urn:btih:{info_hash}", safe="")
         stream_url = f"http://{auth_str}{h}:{p}/stream/{encoded_filename}?link={encoded_link}&index={best_id}&play"
+        probe_url = f"http://{h}:{p}/stream/{encoded_filename}?link={encoded_link}&index={best_id}&play"
 
-        log(f"TorrServer resolved stream: {stream_url[:120]}...", level="info")
+        if Config.torrent_preflight_check():
+            _prog(60, "Verificando descarga activa en TorrServer...")
+            got = self._probe_front_bytes(
+                probe_url,
+                auth_header=headers.get("Authorization"),
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                self._remove_torrent(base_api_url, headers, info_hash)
+                return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
+            if got <= 0:
+                self._remove_torrent(base_api_url, headers, info_hash)
+                return PlaybackResult(
+                    success=False,
+                    provider=self.name,
+                    title=release.title,
+                    error="Torrent sin descarga activa en TorrServer (0 B/s). Elige otro enlace.",
+                    stalled=True,
+                )
+
+        log(f"TorrServer resolved stream: {probe_url[:120]}...", level="info")
         return PlaybackResult(
             success=True,
             url=stream_url,

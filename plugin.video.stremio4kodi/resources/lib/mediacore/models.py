@@ -216,14 +216,17 @@ class StreamRelease:
                 clean_params.append((k, clean_v))
 
             for tr in [
+                "http://tracker.opentrackr.org:1337/announce",
                 "udp://tracker.opentrackr.org:1337/announce",
+                "udp://open.demonii.com:1337/announce",
                 "udp://open.stealth.si:80/announce",
+                "udp://exodus.desync.com:6969/announce",
                 "udp://tracker.torrent.eu.org:451/announce",
                 "udp://explodie.org:6969/announce",
-                "udp://tracker.openbittorrent.com:6969/announce",
+                "http://open.acgnxtracker.com:80/announce",
                 "https://tracker.tamersunion.org:443/announce",
             ]:
-                if len(seen_tr) >= 10:
+                if len(seen_tr) >= 18:
                     break
                 if tr.lower() not in seen_tr:
                     clean_params.append(("tr", tr))
@@ -234,15 +237,48 @@ class StreamRelease:
         except Exception:
             return mag.split("\r")[0].split("\n")[0].strip()
 
+    def extra_trackers(self) -> List[str]:
+        """Extract normalized HTTP/UDP announce URLs from Stremio 'sources' metadata."""
+        extra_dict = self.extra or {}
+        raw_sources = list(extra_dict.get("sources") or [])
+        raw_stream = extra_dict.get("raw")
+        if isinstance(raw_stream, dict) and isinstance(raw_stream.get("sources"), list):
+            raw_sources.extend(raw_stream["sources"])
+        out: List[str] = []
+        seen = set()
+        for entry in raw_sources:
+            if not isinstance(entry, str):
+                continue
+            t = entry.strip()
+            if not t or t.lower().startswith("dht:"):
+                continue
+            if t.lower().startswith("tracker:"):
+                t = t[8:].strip()
+            if t and (t.startswith("udp://") or t.startswith("http://") or t.startswith("https://")):
+                low = t.lower()
+                if low not in seen:
+                    seen.add(low)
+                    out.append(t)
+        return out
+
     @property
     def magnet_uri(self) -> str:
+        extra_trs = self.extra_trackers()
         if self.url and self.url.startswith("magnet:"):
-            return self._clean_magnet_string(self.url)
+            base_mag = self.url
+            if extra_trs:
+                import urllib.parse
+                tr_suffix = "&".join(f"tr={urllib.parse.quote(t, safe=':')}" for t in extra_trs[:14])
+                base_mag = f"{base_mag}&{tr_suffix}"
+            return self._clean_magnet_string(base_mag)
         if self.info_hash:
             import urllib.parse
             clean_title = re.sub(r'[\r\n\t]+', ' ', (self.title or "Stream").split("\n")[0].split("\r")[0]).strip()
             name = urllib.parse.quote(clean_title, safe="")
             mag = f"magnet:?xt=urn:btih:{self.info_hash}&dn={name}"
+            if extra_trs:
+                tr_suffix = "&".join(f"tr={urllib.parse.quote(t, safe=':')}" for t in extra_trs[:14])
+                mag = f"{mag}&{tr_suffix}"
             return self._clean_magnet_string(mag)
         return ""
 

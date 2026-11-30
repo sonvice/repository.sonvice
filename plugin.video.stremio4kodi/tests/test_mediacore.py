@@ -425,6 +425,150 @@ class TestMediaCore(unittest.TestCase):
             self.assertFalse(os.path.exists(fr_file))
             self.assertFalse(os.path.exists(tor_file))
 
+    def test_dht_strict_title_and_episode_matching_blocks_unrelated_torrents(self):
+        from resources.lib.mediacore.models import MediaItem
+        from resources.lib.mediacore.sources.dht import DhtSource, release_matches_media, strip_episode_suffix
+
+        self.assertEqual(strip_episode_suffix("12 12 12 S01E05"), "12 12 12")
+        self.assertFalse(
+            release_matches_media(
+                "12.Monkeys.S01E05.HDTV.x264-KILLERS[ettv]",
+                ["12 12 12"],
+                season=1,
+                episode=5,
+            )
+        )
+        self.assertFalse(
+            release_matches_media(
+                "Big.Zuus.12.Dishes.in.12.Hours.S01E05.HDTV.x264-TORRENTGALAXY",
+                ["12 12 12"],
+                season=1,
+                episode=5,
+            )
+        )
+        self.assertFalse(
+            release_matches_media(
+                "Krapopolis S01E05 12 Angry Goat Herders 1080p HULU WEB-DL",
+                ["12 12 12"],
+                season=1,
+                episode=5,
+            )
+        )
+        self.assertTrue(
+            release_matches_media(
+                "12.12.12.S01E05.1080p.WEB-DL.DDP5.1.H.264",
+                ["12 12 12"],
+                season=1,
+                episode=5,
+            )
+        )
+        self.assertTrue(
+            release_matches_media(
+                "ALF Complete Series (S01 - S04) 1080p x264 Phun Psyz",
+                ["ALF"],
+                season=1,
+                episode=14,
+            )
+        )
+
+        src = DhtSource()
+        seen_queries = []
+        src._client.search = lambda q, category="series": (
+            seen_queries.append(q)
+            or [
+                {"title": "12.Monkeys.S01E05.HDTV.x264\nS:80 | 300 MB", "infoHash": "a" * 40, "seeds": 80},
+                {"title": "12.12.12.S01E05.1080p.WEB-DL\nS:45 | 1.2 GB", "infoHash": "b" * 40, "seeds": 45},
+            ]
+        )
+        item = MediaItem(
+            media_type="series",
+            title="12 12 12 S01E05",
+            season=1,
+            episode=5,
+            ids={"imdb": "tt32375763"},
+        )
+        out = src.search(item)
+        self.assertEqual(seen_queries, ["12 12 12 S01E05"])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].info_hash, "b" * 40)
+
+    def test_stremio_trackers_preserved_and_dead_cometa_pruned(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.stremio"),
+            settings={"stremio_addons": "https://torrentio.strem.fun;;https://cometa.stremx.net"},
+        ) as ctx:
+            from resources.lib.mediacore.models import StreamRelease
+
+            urls = ctx.config.Config.stremio_addon_urls()
+            self.assertIn("https://torrentio.strem.fun", urls)
+            self.assertTrue(all("cometa.stremx.net" not in u for u in urls))
+
+            rel = StreamRelease(
+                title="Sample.Movie.2025.1080p",
+                info_hash="c" * 40,
+                extra={
+                    "sources": [
+                        "dht:" + ("c" * 40),
+                        "tracker:http://custom.tracker.example:8080/announce",
+                    ]
+                },
+            )
+            self.assertIn("custom.tracker.example", rel.magnet_uri)
+
+            # Authoritative 404/403 must not fall back to requests or curl
+            client = ctx.stremio.StremioClient()
+            fallbacks = []
+            client._get_urllib = lambda _u, _t: ctx.stremio._AUTHORITATIVE_HTTP_FAIL
+            client._get_requests = lambda _u, _t: fallbacks.append("requests")
+            client._get_curl = lambda _u, _t: fallbacks.append("curl")
+            self.assertIsNone(client._get("https://peerflix.mov/stream/series/tt1:1:1.json"))
+            self.assertEqual(fallbacks, [])
+            client.cache.close()
+
+    def test_torrserver_stalled_without_metadata_returns_clean_error_and_removes_torrent(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.mediacore.playback.torrserver"),
+            settings={"torrent_preflight_check": "true"},
+        ) as ctx:
+            import json as jsonlib
+            from unittest.mock import patch
+            from resources.lib.mediacore.models import StreamRelease
+
+            prov = ctx.torrserver.TorrServerProvider(sleep_fn=lambda _s: None)
+            prov.is_alive = lambda timeout=None: True
+            actions = []
+
+            class _FakeResp:
+                headers = {}
+
+                def __init__(self, body: bytes):
+                    self._body = body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self, _n=-1):
+                    return self._body
+
+            def fake_urlopen(req, timeout=2.0):
+                body = jsonlib.loads((req.data or b"{}").decode("utf-8"))
+                act = body.get("action")
+                actions.append(act)
+                if act == "get":
+                    return _FakeResp(b'{"file_stats": []}')
+                return _FakeResp(b"{}")
+
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                rel = StreamRelease(title="Dead.Swarm.S01E05", info_hash="d" * 40)
+                res = prov.resolve(rel)
+
+            self.assertFalse(res.success)
+            self.assertTrue(res.stalled)
+            self.assertIn("rem", actions)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -570,16 +570,21 @@ class TestPhase3UX(unittest.TestCase):
             prov.is_alive = lambda timeout=None: True
 
             class _Resp:
+                headers = {}
+
                 def __init__(self, payload):
-                    self._raw = json.dumps(payload).encode("utf-8")
+                    self._raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
                 def __enter__(self): return self
                 def __exit__(self, *a): pass
-                def read(self): return self._raw
+                def read(self, _n=-1): return self._raw if _n < 0 else self._raw[:_n]
 
             orig_urlopen = urllib.request.urlopen
             calls = []
 
             def _fake_urlopen(req, timeout=1.0):
+                if "/stream/" in req.full_url:
+                    calls.append((req.full_url, "stream"))
+                    return _Resp(b"\x1a\x45\xdf\xa3" + (b"\x00" * 65532))
                 body = json.loads(req.data.decode("utf-8")) if req.data else {}
                 calls.append((req.full_url, body.get("action")))
                 if req.full_url.endswith("/settings"):

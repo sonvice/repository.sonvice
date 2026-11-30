@@ -53,6 +53,7 @@ class StremioSource(BaseSource):
                 info_hash = s.get("infoHash") or ""
                 file_idx = s.get("fileIdx")
                 url = s.get("url") or ""
+                raw_sources = s.get("sources") if isinstance(s.get("sources"), list) else []
 
                 quality = meta.get("resolution") or "Unknown"
                 codec = meta.get("codec") or ""
@@ -81,7 +82,7 @@ class StremioSource(BaseSource):
                     is_debrid_cached=is_cached,
                     debrid_provider=debrid_prov,
                     url=url,
-                    extra={"raw": s},
+                    extra={"raw": s, "sources": raw_sources},
                 )
                 releases.append(rel)
             except Exception as e:

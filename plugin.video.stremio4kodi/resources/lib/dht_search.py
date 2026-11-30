@@ -208,12 +208,19 @@ class BitsearchClient:
             "_addon": source
         }
 
-    def _get_json(self, url, timeout=5.0):
+    def _get_json(self, url, timeout=4.5):
         start = time.monotonic()
-        deadline = start + max(2.0, float(timeout))
+        total_t = max(2.0, float(timeout))
+        deadline = start + total_t
         try:
             import requests
-            resp = requests.get(url, headers={"User-Agent": "plugin.video.stremio4kodi"}, timeout=timeout)
+            resp = requests.get(
+                url,
+                headers={"User-Agent": "plugin.video.stremio4kodi"},
+                timeout=(min(2.0, total_t), min(3.5, total_t)),
+            )
+            if resp.status_code in (400, 401, 403, 404, 410, 422, 429):
+                return None
             resp.raise_for_status()
             return resp.json()
         except Exception as e:
@@ -228,7 +235,7 @@ class BitsearchClient:
             max_t = max(2, int(round(rem)))
             result = subprocess.run(
                 [
-                    "curl", "-sL", "--connect-timeout", str(min(3, max_t)),
+                    "curl", "-4", "-sL", "--connect-timeout", "2",
                     "--max-time", str(max_t),
                     "-H", "User-Agent: plugin.video.stremio4kodi",
                     url,

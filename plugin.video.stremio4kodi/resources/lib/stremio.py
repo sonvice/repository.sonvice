@@ -16,6 +16,8 @@ from resources.lib.textutil import safe_url_for_log
 
 USER_AGENT = "plugin.video.stremio4kodi"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_AUTHORITATIVE_HTTP_FAIL = object()
+_NON_RETRYABLE_STATUS = (400, 401, 403, 404, 405, 410, 422, 451)
 
 try:
     import requests
@@ -44,7 +46,9 @@ class StremioClient:
         total_timeout = max(1.0, float(timeout or Config.stremio_timeout()))
         deadline = time.monotonic() + total_timeout
 
-        data = self._get_urllib(url, total_timeout)
+        data = self._get_urllib(url, min(total_timeout, 6.5))
+        if data is _AUTHORITATIVE_HTTP_FAIL:
+            return None
         if data is not None:
             return data
 
@@ -53,6 +57,8 @@ class StremioClient:
             return None
 
         data = self._get_requests(url, rem)
+        if data is _AUTHORITATIVE_HTTP_FAIL:
+            return None
         if data is not None:
             return data
 
@@ -67,6 +73,7 @@ class StremioClient:
 
     def _get_urllib(self, url, timeout):
         import json as jsonlib
+        import urllib.error
         try:
             import urllib.request
             req = urllib.request.Request(
@@ -91,6 +98,10 @@ class StremioClient:
             if not text or text[0] not in ("{", "["):
                 return None
             return jsonlib.loads(text)
+        except urllib.error.HTTPError as he:
+            if he.code in _NON_RETRYABLE_STATUS:
+                return _AUTHORITATIVE_HTTP_FAIL
+            log(f"urllib HTTP {he.code} [{safe_url_for_log(url)}]", level="debug")
         except Exception as e:
             log(f"urllib error [{safe_url_for_log(url)}]: {type(e).__name__}", level="debug")
         return None
@@ -106,9 +117,11 @@ class StremioClient:
                     "User-Agent": USER_AGENT,
                     "Accept": "application/json",
                 },
-                timeout=(min(4.0, timeout), timeout),
+                timeout=(min(2.5, timeout), timeout),
                 stream=True,
             ) as resp:
+                if resp.status_code in _NON_RETRYABLE_STATUS:
+                    return _AUTHORITATIVE_HTTP_FAIL
                 resp.raise_for_status()
                 chunks = []
                 total = 0
@@ -167,13 +180,17 @@ class StremioClient:
 
         cache_key = f"manifest:{base_url}"
         cached = self.cache.get(cache_key)
-        if cached:
+        if isinstance(cached, dict):
+            if cached.get("_dead"):
+                return None
             return cached
-        data = self._get(manifest_req_url)
-        if data:
+        data = self._get(manifest_req_url, timeout=min(5.0, float(Config.stremio_timeout())))
+        if isinstance(data, dict) and data:
             data["_resolved_url"] = base_url
             self.cache.set(cache_key, data, ttl=86400)
-        return data
+            return data
+        self.cache.set(cache_key, {"_dead": True}, ttl=180)
+        return None
 
     def get_all_manifests(self):
         manifests = {}
@@ -344,18 +361,18 @@ class StremioClient:
         best_meta = None
         best_priority = -1
 
-        for addon_url in Config.stremio_addon_urls():
+        def _fetch_meta(addon_url):
             manifest = self.get_manifest(addon_url)
             if not manifest:
-                continue
+                return None
             types = manifest.get("types", [])
             resources = [r if isinstance(r, str) else r.get("name", "")
                          for r in manifest.get("resources", [])]
             if media_type not in types or "meta" not in resources:
-                continue
+                return None
             resolved_url = manifest.get("_resolved_url", self._resolve_addon_url(addon_url))
             url = f"{resolved_url}/meta/{media_type}/{imdb_id}.json"
-            data = self._get(url)
+            data = self._get(url, timeout=min(5.5, float(Config.stremio_timeout())))
             if data and "meta" in data:
                 meta = data["meta"]
                 priority = 0
@@ -367,11 +384,27 @@ class StremioClient:
                         priority = 20
                 elif "cinemeta" in addon_name or "cinemeta" in addon_id:
                     priority = 5
-                if priority > best_priority:
-                    best_priority = priority
-                    best_meta = meta
-                if priority >= 20:
-                    break
+                return priority, meta
+            return None
+
+        urls = Config.stremio_addon_urls()
+        if Config.stremio_parallel() and len(urls) > 1:
+            candidates = collect_bounded(
+                _fetch_meta,
+                urls,
+                max_workers=min(len(urls), 5),
+                on_error=lambda _u, exc: log(f"Meta fetch error: {exc}", level="debug"),
+            )
+            for item in candidates:
+                if item and item[0] > best_priority:
+                    best_priority, best_meta = item
+        else:
+            for addon_url in urls:
+                item = _fetch_meta(addon_url)
+                if item and item[0] > best_priority:
+                    best_priority, best_meta = item
+                    if best_priority >= 20:
+                        break
 
         if best_meta and Config.cache_enabled():
             self.cache.set(cache_key, best_meta)
@@ -387,6 +420,8 @@ class StremioClient:
 
         all_streams = []
 
+        stream_timeout = min(6.5, float(Config.stremio_timeout()))
+
         def _fetch(addon_url):
             manifest = self.get_manifest(addon_url)
             if not manifest:
@@ -397,7 +432,7 @@ class StremioClient:
                 return []
             resolved_url = manifest.get("_resolved_url", self._resolve_addon_url(addon_url))
             url = f"{resolved_url}/stream/{media_type}/{imdb_id}.json"
-            data = self._get(url)
+            data = self._get(url, timeout=stream_timeout)
             if data:
                 streams = data.get("streams", [])
                 name = manifest.get("name", "Unknown")
@@ -413,7 +448,7 @@ class StremioClient:
             batches = collect_bounded(
                 _fetch,
                 urls,
-                max_workers=min(len(urls), 4),
+                max_workers=min(len(urls), 6),
                 on_error=lambda _u, exc: log(f"Stream fetch error: {exc}", level="error"),
             )
             for batch in batches:
