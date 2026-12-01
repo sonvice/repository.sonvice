@@ -37,25 +37,47 @@ class TorrServerProvider(BasePlaybackProvider):
         except Exception:
             pass
 
+    def _get_torrent_stats(self, base_api_url: str, headers: dict, info_hash: str) -> Optional[dict]:
+        if not info_hash or not base_api_url:
+            return None
+        try:
+            payload = json.dumps({"action": "get", "hash": info_hash}).encode("utf-8")
+            req = urllib.request.Request(f"{base_api_url}/torrents", data=payload, headers=headers)
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
     def _probe_front_bytes(
         self,
         stream_url: str,
         auth_header: Optional[str] = None,
         want_bytes: int = 65536,
-        max_wait_s: float = 18.0,
+        max_wait_s: float = 20.0,
+        max_preload_wait_s: float = 60.0,
+        info_hash: Optional[str] = None,
+        base_api_url: Optional[str] = None,
+        api_headers: Optional[dict] = None,
         on_progress=None,
         cancel_event=None,
     ) -> int:
         """
-        Verify TorrServer is actually delivering initial bytes before handing the HTTP URL
-        to Kodi CVideoPlayer (preventing CCurlFile::Stat from freezing Kodi UI for 60s x 3).
+        Verify TorrServer delivers initial bytes before handing the HTTP URL to Kodi CVideoPlayer.
+        TorrServer MatriX blocks `/stream/...&play` until its configured PreloadCache completes,
+        so we hold continuous timeouts (up to 16s per read) and extend wait while `download_speed > 0`
+        or `preloaded_bytes` increases instead of killing active 1-4 MB/s preloads prematurely.
         """
-        deadline = time.monotonic() + max_wait_s
+        start_ts = time.monotonic()
+        deadline = start_ts + max_wait_s
+        hard_deadline = start_ts + max(max_wait_s, max_preload_wait_s)
         got_bytes = 0
-        while got_bytes < want_bytes and time.monotonic() < deadline:
+        last_preloaded = -1
+        while got_bytes < want_bytes and time.monotonic() < min(deadline, hard_deadline):
             if cancel_event is not None and cancel_event.is_set():
                 return got_bytes
-            remaining = max(2.0, min(6.0, deadline - time.monotonic()))
+            effective_end = min(deadline, hard_deadline)
+            remaining = max(4.0, min(16.0, max(4.0, effective_end - time.monotonic())))
             hdrs = {
                 "User-Agent": "Kodi",
                 "Range": f"bytes={got_bytes}-{want_bytes - 1}",
@@ -65,19 +87,25 @@ class TorrServerProvider(BasePlaybackProvider):
             try:
                 req = urllib.request.Request(stream_url, headers=hdrs)
                 with urllib.request.urlopen(req, timeout=remaining) as resp:
-                    chunk = resp.read(65536)
-                    if chunk:
+                    cr = str(resp.headers.get("Content-Range") or "")
+                    while got_bytes < want_bytes:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return got_bytes
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
                         got_bytes += len(chunk)
                         if on_progress is not None:
-                            pct = min(82, 62 + int((got_bytes * 20) / max(1, want_bytes)))
+                            pct = min(84, 62 + int((got_bytes * 22) / max(1, want_bytes)))
                             on_progress(pct, f"Cargando buffer TorrServer ({got_bytes // 1024} KB)...")
                         if got_bytes >= 32768:
                             return got_bytes
-                        cr = str(resp.headers.get("Content-Range") or "")
                         if "/" in cr:
                             tot_s = cr.rsplit("/", 1)[-1].strip()
                             if tot_s.isdigit() and got_bytes >= int(tot_s):
                                 return got_bytes
+                    if got_bytes > 0:
+                        return got_bytes
             except urllib.error.HTTPError as he:
                 if he.code in (404, 410):
                     return 0
@@ -85,6 +113,42 @@ class TorrServerProvider(BasePlaybackProvider):
                 pass
             if cancel_event is not None and cancel_event.is_set():
                 return got_bytes
+
+            if info_hash and base_api_url:
+                st = self._get_torrent_stats(base_api_url, api_headers or {"User-Agent": "Kodi", "Content-Type": "application/json"}, info_hash)
+                if st:
+                    try:
+                        preloaded = int(st.get("preloaded_bytes") or 0)
+                    except (TypeError, ValueError):
+                        preloaded = 0
+                    try:
+                        preload_sz = int(st.get("preload_size") or 0)
+                    except (TypeError, ValueError):
+                        preload_sz = 0
+                    try:
+                        dl_speed = float(st.get("download_speed") or 0.0)
+                    except (TypeError, ValueError):
+                        dl_speed = 0.0
+                    active_peers = int(st.get("active_peers") or 0)
+                    is_progressing = (
+                        dl_speed > 0.0
+                        or preloaded > max(0, last_preloaded)
+                        or (preloaded > 0 and active_peers > 0)
+                    )
+                    if preloaded > last_preloaded:
+                        last_preloaded = preloaded
+                    if is_progressing:
+                        # TorrServer is actively filling PreloadCache; keep deadline ahead of current time up to hard_deadline
+                        deadline = min(hard_deadline, max(deadline, time.monotonic() + 14.0))
+                        if on_progress is not None:
+                            pct = min(82, 60 + int((preloaded * 20) / preload_sz)) if preload_sz > 0 else 68
+                            mb_done = preloaded / (1024 * 1024)
+                            mb_tot = preload_sz / (1024 * 1024) if preload_sz > 0 else 0.0
+                            spd_mb = dl_speed / (1024 * 1024)
+                            if mb_tot > 0.1:
+                                on_progress(pct, f"Preloading TorrServer ({mb_done:.1f}/{mb_tot:.1f} MB, {spd_mb:.1f} MB/s)...")
+                            elif dl_speed > 0:
+                                on_progress(pct, f"Preloading TorrServer ({mb_done:.1f} MB, {spd_mb:.1f} MB/s)...")
             self._sleep(0.35)
         return got_bytes
 
@@ -283,6 +347,7 @@ class TorrServerProvider(BasePlaybackProvider):
                 self._sleep(0.3)
 
             if not got_metadata:
+                log(f"TorrServer metadata timeout ({info_hash})", level="warning")
                 self._remove_torrent(base_api_url, headers, info_hash)
                 return PlaybackResult(
                     success=False,
@@ -315,6 +380,9 @@ class TorrServerProvider(BasePlaybackProvider):
             got = self._probe_front_bytes(
                 probe_url,
                 auth_header=headers.get("Authorization"),
+                info_hash=info_hash,
+                base_api_url=base_api_url,
+                api_headers=headers,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
             )
@@ -322,6 +390,7 @@ class TorrServerProvider(BasePlaybackProvider):
                 self._remove_torrent(base_api_url, headers, info_hash)
                 return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
             if got <= 0:
+                log(f"TorrServer preflight returned 0 bytes ({info_hash or probe_url[:60]})", level="warning")
                 self._remove_torrent(base_api_url, headers, info_hash)
                 return PlaybackResult(
                     success=False,

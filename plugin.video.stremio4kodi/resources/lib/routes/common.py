@@ -580,17 +580,22 @@ def launch_stream(router, stream, imdb_id, media_type, title, skip_resume_prompt
                 context, sub_list = None, []
 
         if not playable_url or context is None:
-            log("Playback launch aborted (stream resolution returned None or cancelled)", level="info")
+            last_res = getattr(router.resolver, "last_result", None)
+            err_detail = getattr(last_res, "error", "") if last_res is not None else ""
+            prov_name = getattr(last_res, "provider", "") if last_res is not None else ""
+            log(
+                f"Playback launch aborted (provider={prov_name or 'N/A'}, reason={err_detail or 'cancelled/None'})",
+                level="info",
+            )
             router.cache.delete("_is_launching_playback")
             router.cache.delete("_chosen_resume_pos")
             router.cache.delete("_chosen_resume_id")
-            last_res = getattr(router.resolver, "last_result", None)
             if (
                 last_res is not None
                 and not getattr(last_res, "cancelled_by_user", False)
-                and getattr(last_res, "error", "")
+                and err_detail
             ):
-                ui.show_notification(sanitize_user_error(None, last_res.error), time=3000)
+                ui.show_notification(sanitize_user_error(None, err_detail), time=3000)
             return False
 
         season = context.get("season", "")

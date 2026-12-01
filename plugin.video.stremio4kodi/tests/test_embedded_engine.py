@@ -230,6 +230,29 @@ class TestEmbeddedEngine(unittest.TestCase):
                 self.assertEqual(res.provider, "Integrado")
                 self.assertIn(f"/{'a' * 40}/1", res.url)
 
+                # Continuous probe timeout >= 15s (not 6s cuts) and out-of-range fileIdx falls back to episode match
+                seen_stream_timeouts = []
+                orig_urlopen = __import__("urllib.request").request.urlopen
+
+                def spy_urlopen(req, timeout=None, *a, **kw):
+                    url_s = getattr(req, "full_url", str(req))
+                    if f"/{'a' * 40}/" in url_s and "/create" not in url_s and "/remove" not in url_s:
+                        seen_stream_timeouts.append(timeout)
+                    return orig_urlopen(req, timeout=timeout, *a, **kw)
+
+                rel_oob = StreamRelease(
+                    title="Show S01E02",
+                    info_hash="a" * 40,
+                    file_idx=99,
+                    url=f"magnet:?xt=urn:btih:{'a' * 40}",
+                    extra={"season": 1, "episode": 2},
+                )
+                with patch("urllib.request.urlopen", side_effect=spy_urlopen):
+                    res_oob = pm.resolve(rel_oob, confirm_p2p=lambda: True)
+                self.assertTrue(res_oob.success)
+                self.assertIn(f"/{'a' * 40}/1", res_oob.url)
+                self.assertGreaterEqual(seen_stream_timeouts[0], 15.0)
+
                 # Cold torrent with 0 front bytes should clean up via /remove and report stalled
                 _FakeEngineHandler.front_bytes = b""
                 emb = ctx.embedded.EmbeddedEngineProvider(base_url=base_url, ensure_running_fn=lambda: True, sleep_fn=lambda _s: None)

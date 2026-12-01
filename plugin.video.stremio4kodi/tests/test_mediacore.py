@@ -407,6 +407,7 @@ class TestMediaCore(unittest.TestCase):
             self.assertEqual(vals.get("auto_kodi_buffer_size"), "false")
             self.assertEqual(vals.get("buffer_size"), "25")
             self.assertEqual(vals.get("keep_downloading"), "2")
+            self.assertEqual(vals.get("magnet_resolve_timeout"), "45")
             self.assertEqual(vals.get("autoload_torrents"), "false")
             self.assertEqual(vals.get("autoload_torrents_paused"), "false")
 
@@ -568,6 +569,103 @@ class TestMediaCore(unittest.TestCase):
             self.assertFalse(res.success)
             self.assertTrue(res.stalled)
             self.assertIn("rem", actions)
+
+    def test_torrserver_extends_probe_while_preload_advances_and_succeeds(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.mediacore.playback.torrserver"),
+            settings={"torrent_preflight_check": "true"},
+        ) as ctx:
+            import json as jsonlib
+            from unittest.mock import patch
+            from resources.lib.mediacore.models import StreamRelease
+
+            prov = ctx.torrserver.TorrServerProvider(sleep_fn=lambda _s: None)
+            prov.is_alive = lambda timeout=None: True
+            stream_attempts = [0]
+            prog_msgs = []
+            seen_timeouts = []
+
+            class _FakeResp:
+                headers = {}
+
+                def __init__(self, body: bytes):
+                    self._body = body
+                    self._pos = 0
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self, n=-1):
+                    if self._pos >= len(self._body):
+                        return b""
+                    if n is None or n < 0:
+                        chunk = self._body[self._pos:]
+                    else:
+                        chunk = self._body[self._pos:self._pos + n]
+                    self._pos += len(chunk)
+                    return chunk
+
+            def fake_urlopen(req, timeout=2.0):
+                if "/stream/" in req.full_url:
+                    seen_timeouts.append(timeout)
+                    stream_attempts[0] += 1
+                    if stream_attempts[0] < 3:
+                        raise TimeoutError("timed out during preload")
+                    return _FakeResp(b"\x1a\x45\xdf\xa3" + (b"\x00" * 65532))
+                body = jsonlib.loads((req.data or b"{}").decode("utf-8"))
+                if body.get("action") == "get":
+                    return _FakeResp(jsonlib.dumps({
+                        "file_stats": [{"id": 1, "path": "Movie.2025.mkv", "length": 1_500_000_000}],
+                        "preloaded_bytes": stream_attempts[0] * 6_000_000,
+                        "preload_size": 20_000_000,
+                        "download_speed": 2_500_000,
+                        "active_peers": 12,
+                    }).encode("utf-8"))
+                return _FakeResp(b"{}")
+
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                rel = StreamRelease(title="Healthy.Movie.2025", info_hash="e" * 40)
+                res = prov.resolve(rel, on_progress=lambda _p, m: prog_msgs.append(m))
+
+            self.assertTrue(res.success)
+            self.assertGreaterEqual(seen_timeouts[0], 12.0)
+            self.assertTrue(any("Preloading TorrServer" in m for m in prog_msgs), prog_msgs)
+
+    def test_elementum_watchdog_respects_metadata_grace_for_finding_peers(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.mediacore.playback.elementum"),
+            settings={"download_playback_enabled": "false"},
+        ) as ctx:
+            import time as timelib
+
+            prov = ctx.elementum.ElementumProvider()
+            target_hash = "7" * 40
+            prov._api_get_json = lambda _p, timeout=1.5: [
+                {
+                    "id": target_hash,
+                    "info_hash": target_hash,
+                    "status": "Finding peers",
+                    "progress": 0,
+                    "download_rate": 0,
+                    "seeders": 0,
+                }
+            ]
+            prov._api_trigger = lambda _p, timeout=1.5: True
+            stop_event, stalled_event, _t = prov._start_elementum_watchdog(
+                target_hash,
+                poll_interval=0.04,
+                zero_rate_stall_secs=0.2,
+                zero_seed_stall_secs=0.12,
+                metadata_grace_secs=0.5,
+            )
+            try:
+                timelib.sleep(0.22)
+                self.assertFalse(stalled_event.is_set())
+            finally:
+                stop_event.set()
 
 
 if __name__ == "__main__":

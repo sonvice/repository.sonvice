@@ -38,10 +38,10 @@ EXCLUDE_EXACT = {"pyproject.toml", "Makefile", "requirements-dev.txt", "vulture_
 
 
 def _resolve_addon_path(addon_id):
-    """Locate an addon source directory (checking sibling ../<id> first, then ./<id>)."""
+    """Locate an addon source directory (checking repo-local ./<id> first, then sibling ../<id>)."""
     candidates = [
-        os.path.join(REPO_DIR, "..", addon_id),
         os.path.join(REPO_DIR, addon_id),
+        os.path.join(REPO_DIR, "..", addon_id),
     ]
     for path in candidates:
         if os.path.exists(os.path.join(path, "addon.xml")):

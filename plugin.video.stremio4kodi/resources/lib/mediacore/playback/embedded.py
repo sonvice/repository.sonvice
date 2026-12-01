@@ -7,6 +7,7 @@ Zero xbmc* imports inside mediacore/.
 import json
 import re
 import struct
+import threading
 import time
 from typing import Callable, Optional
 import urllib.error
@@ -110,6 +111,9 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         self._explicit_base_url = base_url.rstrip("/") if base_url else None
         self._ensure_running_fn = ensure_running_fn
         self._sleep = sleep_fn or time.sleep
+        self._attempt_lock = threading.Lock()
+        self._active_attempts = {}
+        self._attempt_seq = 0
 
     @property
     def base_url(self) -> str:
@@ -184,7 +188,7 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         self,
         stream_url: str,
         want_bytes: int = 262144,
-        max_wait_s: float = 24.0,
+        max_wait_s: float = 34.0,
         on_progress=None,
         cancel_event=None,
     ) -> int:
@@ -199,7 +203,10 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         while got_bytes < want_bytes and time.monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 return got_bytes
-            remaining = max(2.0, min(6.0, deadline - time.monotonic()))
+            # Hold a continuous HTTP connection (up to 32s on initial byte) for cold P2P piece #1
+            # instead of aborting Go's r.Context() mid-download.
+            cap = 32.0 if got_bytes == 0 else 14.0
+            remaining = max(4.0, min(cap, max(4.0, deadline - time.monotonic())))
             try:
                 req = urllib.request.Request(
                     stream_url,
@@ -209,23 +216,34 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
                     },
                 )
                 with urllib.request.urlopen(req, timeout=remaining) as resp:
-                    chunk = resp.read(131072)
-                    if chunk:
+                    cr = str(resp.headers.get("Content-Range") or "")
+                    while got_bytes < want_bytes:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return got_bytes
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
                         if len(self._last_header_sample) < 65536:
                             self._last_header_sample += chunk[: 65536 - len(self._last_header_sample)]
                         got_bytes += len(chunk)
                         if on_progress is not None:
                             pct = min(74, 58 + int((got_bytes * 16) / max(1, want_bytes)))
                             on_progress(pct, f"Cargando buffer inicial ({got_bytes // 1024} KB)...")
-                        # Healthy swarms buffer >= 192 KB quickly; slower swarms pass once >= 36 KB arrived after 4s
-                        if got_bytes >= 196608 or (got_bytes >= 36864 and (time.monotonic() - start_ts) >= 3.5):
+                        elapsed = time.monotonic() - start_ts
+                        if (
+                            got_bytes >= 196608
+                            or (got_bytes >= 65536 and elapsed >= 2.0)
+                            or (got_bytes >= 36864 and elapsed >= 3.5)
+                        ):
                             return got_bytes
-                        # Small test payloads where entire response was smaller than 192 KB
-                        cr = str(resp.headers.get("Content-Range") or "")
                         if "/" in cr:
                             tot_s = cr.rsplit("/", 1)[-1].strip()
                             if tot_s.isdigit() and got_bytes >= int(tot_s):
                                 return got_bytes
+                        if got_bytes >= want_bytes or time.monotonic() >= deadline:
+                            break
+                    if got_bytes >= 36864:
+                        return got_bytes
             except urllib.error.HTTPError as he:
                 if he.code in (404, 410):
                     return 0
@@ -288,7 +306,7 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
             if cancel_event is not None and cancel_event.is_set():
                 return warmed
             req_end = min(end_limit - 1, cur + chunk_size - 1)
-            remaining = max(2.0, min(8.0, deadline - time.monotonic()))
+            remaining = max(3.0, min(12.0, deadline - time.monotonic()))
             try:
                 data = self._read_range_bytes(stream_url, cur, req_end, timeout_s=remaining)
             except Exception:
@@ -438,6 +456,19 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
             cancel_event=cancel_event,
         )
 
+    def _begin_attempt(self, info_hash: str) -> int:
+        with self._attempt_lock:
+            self._attempt_seq += 1
+            seq = self._attempt_seq
+            self._active_attempts[info_hash] = seq
+            return seq
+
+    def _remove_torrent_if_current(self, info_hash: str, attempt_id: int) -> None:
+        with self._attempt_lock:
+            if self._active_attempts.get(info_hash) != attempt_id:
+                return
+        self._remove_torrent(info_hash)
+
     def _remove_torrent(self, info_hash: str) -> None:
         get_supervisor().remove_torrent(info_hash, server_url=self.base_url)
 
@@ -484,6 +515,7 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         if _cancelled():
             return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
 
+        attempt_id = self._begin_attempt(info_hash)
         extra_meta = getattr(release, "extra", {}) or {}
         extra_trs = release.extra_trackers() if hasattr(release, "extra_trackers") else []
         trackers = _normalize_trackers(list(extra_trs) + extract_magnet_trackers(uri))
@@ -493,10 +525,11 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         _prog(32, "Conectando con semillas y metadatos del torrent...")
         stats = self._create_torrent(info_hash, trackers, cancel_event=cancel_event)
         if _cancelled():
-            self._remove_torrent(info_hash)
+            self._remove_torrent_if_current(info_hash, attempt_id)
             return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
         if stats is None:
-            self._remove_torrent(info_hash)
+            log(f"Embedded engine metadata timeout ({info_hash}) after /create budget", level="warning")
+            self._remove_torrent_if_current(info_hash, attempt_id)
             return PlaybackResult(
                 success=False,
                 provider=self.name,
@@ -505,8 +538,14 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
                 stalled=True,
             )
 
+        files_list = stats.get("files") if isinstance(stats, dict) else None
         file_idx = release.file_idx
-        if file_idx is None:
+        if (
+            file_idx is None
+            or not isinstance(file_idx, int)
+            or isinstance(file_idx, bool)
+            or (isinstance(files_list, list) and files_list and not (0 <= file_idx < len(files_list)))
+        ):
             file_idx = pick_best_file_idx(stats, season=req_season, episode=req_episode)
 
         tr_q = ("?" + urllib.parse.urlencode([("tr", t) for t in trackers])) if trackers else ""
@@ -515,10 +554,15 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
         _prog(58, "Verificando inicio del video (cargando buffer)...")
         got = self._probe_front_bytes(stream_url, on_progress=on_progress, cancel_event=cancel_event)
         if _cancelled():
-            self._remove_torrent(info_hash)
+            self._remove_torrent_if_current(info_hash, attempt_id)
             return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
         if got <= 0:
-            self._remove_torrent(info_hash)
+            log(
+                f"Embedded engine stalled reading initial bytes ({info_hash}/{file_idx}, "
+                f"peers={stats.get('peers') if isinstance(stats, dict) else '?'})",
+                level="warning",
+            )
+            self._remove_torrent_if_current(info_hash, attempt_id)
             return PlaybackResult(
                 success=False,
                 provider=self.name,
@@ -536,7 +580,7 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
             cancel_event=cancel_event,
         )
         if _cancelled():
-            self._remove_torrent(info_hash)
+            self._remove_torrent_if_current(info_hash, attempt_id)
             return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
 
         self._warm_resume_offset(
@@ -547,7 +591,7 @@ class EmbeddedEngineProvider(BasePlaybackProvider):
             cancel_event=cancel_event,
         )
         if _cancelled():
-            self._remove_torrent(info_hash)
+            self._remove_torrent_if_current(info_hash, attempt_id)
             return PlaybackResult(success=False, provider=self.name, title=release.title, cancelled_by_user=True)
 
         _prog(85, "Video listo. Cargando detalles y subtitulos...")

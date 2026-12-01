@@ -87,7 +87,7 @@ def ensure_elementum_config():
                 "auto_kodi_buffer_size": "false",
                 "buffer_size": "25",  # Avoid 200 MB pre-buffer stalls before playback starts
                 "buffer_timeout": "30",
-                "magnet_resolve_timeout": "25",
+                "magnet_resolve_timeout": "45",
                 "autoload_torrents_paused": "false",
             }
         else:
@@ -106,7 +106,7 @@ def ensure_elementum_config():
                 "auto_kodi_buffer_size": "false",
                 "buffer_size": "25",  # Avoid 200 MB pre-buffer stalls before playback starts
                 "buffer_timeout": "30",
-                "magnet_resolve_timeout": "25",
+                "magnet_resolve_timeout": "45",
                 "autoload_torrents": "false",
                 "autoload_torrents_paused": "false",
             }

@@ -137,14 +137,16 @@ class ElementumProvider(BasePlaybackProvider):
         self,
         target_hash: str,
         poll_interval: float = 1.0,
-        zero_rate_stall_secs: float = 24.0,
-        zero_seed_stall_secs: float = 15.0,
+        zero_rate_stall_secs: float = 45.0,
+        zero_seed_stall_secs: float = 35.0,
+        metadata_grace_secs: float = 30.0,
     ):
         """
         Monitor Elementum during /play resolution:
         1) Auto-resume if stale .fastresume triggers torrent_paused_alert ('Paused (0.00%)').
         2) Detect dead/stalled swarms (0 B/s at 0% progress beyond threshold) and abort/clean
-           the torrent so Elementum unblocks immediately instead of freezing Kodi for minutes.
+           the torrent so Elementum unblocks cleanly, while granting metadata_grace_secs while
+           still in 'Finding peers'/'Allocating' so cold magnets are not aborted mid-resolution.
         """
         stop_event = threading.Event()
         stalled_event = threading.Event()
@@ -153,6 +155,7 @@ class ElementumProvider(BasePlaybackProvider):
         def _watch():
             resumes_sent = 0
             zero_streak = 0.0
+            finding_elapsed = 0.0
             while not stop_event.wait(poll_interval):
                 torrents = self._api_get_json("/torrents/list", timeout=1.2)
                 if not isinstance(torrents, list):
@@ -184,6 +187,11 @@ class ElementumProvider(BasePlaybackProvider):
                     except (TypeError, ValueError):
                         dl_rate, progress, seeders = 0.0, 0.0, 0
 
+                    if status in ("Finding peers", "Allocating") and dl_rate <= 0.0 and progress <= 0.0:
+                        finding_elapsed += poll_interval
+                        if finding_elapsed < metadata_grace_secs:
+                            break
+
                     active_states = ("Downloading", "Buffering", "Finding peers", "Allocating", "Paused")
                     if status in active_states and progress <= 0.0 and dl_rate <= 0.0:
                         zero_streak += poll_interval
@@ -199,6 +207,7 @@ class ElementumProvider(BasePlaybackProvider):
                             return
                     else:
                         zero_streak = 0.0
+                        finding_elapsed = 0.0
                     break
 
         t = threading.Thread(target=_watch, name="s4k-elem-watchdog", daemon=True)
@@ -256,8 +265,8 @@ class ElementumProvider(BasePlaybackProvider):
         stop_event, stalled_event, _watch_thread = self._start_elementum_watchdog(target_hash)
 
         try:
-            # 90s hard cap so dead torrents never lock Kodi for 5 minutes
-            res = opener.open(play_url, timeout=90)
+            # Allow up to 240s so active Elementum buffering is never interrupted at 98%
+            res = opener.open(play_url, timeout=240)
             if res:
                 loc = res.headers.get("Location") or ""
                 # Must be a direct stream URL (starts with http and contains /files/)
@@ -330,7 +339,7 @@ class ElementumProvider(BasePlaybackProvider):
                 message="Reproduciendo con Elementum",
             )
         except Exception as e:
-            if stalled_event.is_set():
+            if stalled_event.is_set() or "timed out" in str(e).lower():
                 log(f"Elementum stalled and aborted: {e}", level="warning")
                 self._cleanup_aborted_torrent(target_hash)
                 return PlaybackResult(
