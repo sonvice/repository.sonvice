@@ -7,9 +7,12 @@ Service — Background monitor for:
   4. Auto subtitle search
 """
 import json
+import os
+import shutil
 import xbmc
 import xbmcgui
 import xbmcaddon
+import xbmcvfs
 
 from resources.lib.cache import CacheDB
 from resources.lib.config import Config
@@ -196,9 +199,8 @@ class PlaybackMonitor(xbmc.Player):
                                 log(f"Paused Elementum torrent on stop: {tid} ({t.get('name', '')})", level="info")
 
                 if not Config.download_playback_enabled():
-                    import xbmcvfs, shutil
                     temp_dir = xbmcvfs.translatePath("special://temp/elementum_downloads")
-                    if os.path.exists(temp_dir):
+                    if temp_dir and os.path.isdir(temp_dir):
                         for entry in os.listdir(temp_dir):
                             full_p = os.path.join(temp_dir, entry)
                             try:
@@ -623,6 +625,28 @@ class StremioService(xbmc.Monitor):
                         pause_req = urllib.request.Request(f"http://127.0.0.1:65220/torrents/pause/{tid}")
                         urllib.request.urlopen(pause_req, timeout=1.5)
                         log(f"Paused Elementum torrent on startup: {tid} ({t.get('name', '')})", level="info")
+        except Exception:
+            pass
+
+        # Purge orphaned temporary streaming files when Kodi is idle and download mode is off
+        try:
+            from resources.lib.config import Config
+            if not Config.download_playback_enabled():
+                temp_dir = xbmcvfs.translatePath("special://temp/elementum_downloads")
+                if temp_dir and os.path.isdir(temp_dir):
+                    cleaned = 0
+                    for entry in os.listdir(temp_dir):
+                        full_p = os.path.join(temp_dir, entry)
+                        try:
+                            if os.path.isdir(full_p):
+                                shutil.rmtree(full_p, ignore_errors=True)
+                            else:
+                                os.remove(full_p)
+                            cleaned += 1
+                        except Exception:
+                            pass
+                    if cleaned:
+                        log(f"Cleaned {cleaned} orphaned item(s) in elementum_downloads", level="info")
         except Exception:
             pass
 

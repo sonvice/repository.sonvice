@@ -85,8 +85,8 @@ def ensure_elementum_config():
                 "download_file_strategy": "0",  # Fast allocation
                 "startup_delay": "0",
                 "auto_kodi_buffer_size": "false",
-                "buffer_size": "25",  # Avoid 200 MB pre-buffer stalls before playback starts
-                "buffer_timeout": "30",
+                "buffer_size": "35",  # Balanced ~70 MB readahead without 200 MB start stalls
+                "buffer_timeout": "60",
                 "magnet_resolve_timeout": "45",
                 "autoload_torrents_paused": "false",
             }
@@ -104,8 +104,8 @@ def ensure_elementum_config():
                 "download_file_strategy": "0",  # Fast allocation
                 "startup_delay": "0",
                 "auto_kodi_buffer_size": "false",
-                "buffer_size": "25",  # Avoid 200 MB pre-buffer stalls before playback starts
-                "buffer_timeout": "30",
+                "buffer_size": "35",  # Balanced ~70 MB readahead without 200 MB start stalls
+                "buffer_timeout": "60",
                 "magnet_resolve_timeout": "45",
                 "autoload_torrents": "false",
                 "autoload_torrents_paused": "false",
@@ -133,6 +133,13 @@ def ensure_elementum_config():
                     s.text = required_settings[sid]
                     changed = True
                 del required_settings[sid]
+            elif sid == "connections_limit":
+                try:
+                    if 0 < int((s.text or "").strip()) < 100:
+                        s.text = "120"
+                        changed = True
+                except ValueError:
+                    pass
 
         for sid, val in required_settings.items():
             elem = ET.SubElement(root, "setting", {"id": sid})
@@ -141,7 +148,13 @@ def ensure_elementum_config():
 
         if changed:
             tree.write(settings_path, encoding="utf-8", xml_declaration=True)
-            log("Configured Elementum settings to avoid memory deadlock (file storage enabled)", level="info")
+            log("Configured Elementum settings to avoid memory deadlock and buffer stalls", level="info")
+            try:
+                req = urllib.request.Request("http://127.0.0.1:65220/reload", headers={"User-Agent": "Kodi"})
+                with urllib.request.urlopen(req, timeout=1.0) as _r:
+                    _r.read(64)
+            except Exception:
+                pass
     except Exception as e:
         log(f"Notice ensuring Elementum settings: {e}", level="debug")
 
@@ -157,37 +170,66 @@ def cleanup_elementum_fastresume(target_hash: str = "", max_age_seconds: int = 8
     removed = 0
     try:
         import time
-        torrents_dir = xbmcvfs.translatePath("special://temp/elementum_torrents")
-        if not os.path.exists(torrents_dir):
-            return 0
+        import xml.etree.ElementTree as ET
+
+        candidate_dirs = []
+        default_dir = xbmcvfs.translatePath("special://temp/elementum_torrents")
+        if default_dir:
+            candidate_dirs.append(default_dir)
+
+        try:
+            elem_settings = os.path.join(
+                xbmcvfs.translatePath("special://profile/addon_data/plugin.video.elementum"),
+                "settings.xml",
+            )
+            if os.path.isfile(elem_settings):
+                root = ET.parse(elem_settings).getroot()
+                for s in root.findall("setting"):
+                    if s.get("id") == "torrents_path" and (s.text or "").strip():
+                        tp = xbmcvfs.translatePath(s.text.strip())
+                        if tp:
+                            candidate_dirs.append(tp)
+                            parent_tp = os.path.dirname(tp.rstrip("/\\"))
+                            if parent_tp:
+                                candidate_dirs.append(parent_tp)
+                        break
+        except Exception:
+            pass
+
+        seen_dirs = set()
         norm_hash = (target_hash or "").strip().lower()
         now = time.time()
-        for entry in os.listdir(torrents_dir):
-            lower = entry.lower()
-            full_p = os.path.join(torrents_dir, entry)
-            if not os.path.isfile(full_p):
+        for torrents_dir in candidate_dirs:
+            norm_dir = os.path.normpath(torrents_dir)
+            if norm_dir in seen_dirs or not os.path.isdir(norm_dir):
                 continue
-            matches_target = bool(
-                norm_hash
-                and (
-                    lower == f"{norm_hash}.fastresume"
-                    or lower == f"{norm_hash}.torrent"
-                    or lower == f".{norm_hash}.file"
-                    or lower == f".{norm_hash}.memory"
+            seen_dirs.add(norm_dir)
+            for entry in os.listdir(norm_dir):
+                lower = entry.lower()
+                full_p = os.path.join(norm_dir, entry)
+                if not os.path.isfile(full_p):
+                    continue
+                matches_target = bool(
+                    norm_hash
+                    and (
+                        lower == f"{norm_hash}.fastresume"
+                        or lower == f"{norm_hash}.torrent"
+                        or lower == f".{norm_hash}.file"
+                        or lower == f".{norm_hash}.memory"
+                    )
                 )
-            )
-            is_old_fastresume = False
-            if not matches_target and (lower.endswith(".fastresume") or lower.endswith(".torrent")):
-                try:
-                    is_old_fastresume = (now - os.path.getmtime(full_p)) > max_age_seconds
-                except OSError:
-                    is_old_fastresume = False
-            if matches_target or is_old_fastresume:
-                try:
-                    os.remove(full_p)
-                    removed += 1
-                except OSError:
-                    pass
+                is_old_fastresume = False
+                if not matches_target and (lower.endswith(".fastresume") or lower.endswith(".torrent")):
+                    try:
+                        is_old_fastresume = (now - os.path.getmtime(full_p)) > max_age_seconds
+                    except OSError:
+                        is_old_fastresume = False
+                if matches_target or is_old_fastresume:
+                    try:
+                        os.remove(full_p)
+                        removed += 1
+                    except OSError:
+                        pass
         if removed:
             log(f"Cleaned {removed} stale Elementum fastresume/torrent file(s)", level="info")
     except Exception as e:
@@ -290,12 +332,16 @@ def ensure_kodi_settings_for_elementum():
 
 def ensure_kodi_stream_cache() -> bool:
     """
-    Ensure Kodi's CFileCache buffers localhost (`127.0.0.1:11470`) and LAN streams on every
+    Ensure Kodi's CFileCache buffers localhost (`127.0.0.1`) and LAN streams smoothly on every
     device (1-2 GB RAM CoreELEC/FireStick/TV-Boxes as well as PCs), preventing premature
     `eof reading from demuxer` drops on temporary P2P speed dips:
-      - Kodi 21+: upgrades `filecache.buffermode` (0/1/2 -> 4) and `filecache.memorysize` (<=20 -> 64 MB) via JSON-RPC.
-      - Kodi 19/20: ensures `<cache><buffermode>0</buffermode></cache>` in `special://profile/advancedsettings.xml`
-        without overwriting existing user `<memorysize>` or other tags.
+      - Kodi 21+: upgrades `filecache.buffermode` (0/2/3 -> 4, preserving user 1=All) and
+        `filecache.memorysize` (<64 -> 64 MB) via JSON-RPC.
+      - Kodi 19/20: ensures `<cache><buffermode>1</buffermode></cache>` (CACHE_BUFFER_MODE_ALL),
+        sane `<readfactor>4</readfactor>` (clamping overly aggressive values >8 like 15/20 that
+        drain Elementum's sequential buffer faster than P2P peers can refill it), >=60 MiB
+        `<memorysize>` (preserving larger user values), and >=60s curl timeouts in
+        `special://profile/advancedsettings.xml`.
     """
     if not Config.elementum_auto_config():
         return False
@@ -310,7 +356,7 @@ def ensure_kodi_stream_cache() -> bool:
                 '{"jsonrpc":"2.0","method":"Settings.GetSettingValue","params":{"setting":"filecache.buffermode"},"id":10}'
             )
             mode_val = (json.loads(r_mode) if r_mode else {}).get("result", {}).get("value")
-            if isinstance(mode_val, int) and mode_val in (0, 1, 2):
+            if isinstance(mode_val, int) and mode_val in (0, 2, 3):
                 xbmc.executeJSONRPC(
                     '{"jsonrpc":"2.0","method":"Settings.SetSettingValue","params":{"setting":"filecache.buffermode","value":4},"id":11}'
                 )
@@ -320,7 +366,7 @@ def ensure_kodi_stream_cache() -> bool:
                 '{"jsonrpc":"2.0","method":"Settings.GetSettingValue","params":{"setting":"filecache.memorysize"},"id":12}'
             )
             mem_val = (json.loads(r_mem) if r_mem else {}).get("result", {}).get("value")
-            if isinstance(mem_val, int) and 0 < mem_val <= 20:
+            if isinstance(mem_val, int) and 0 < mem_val < 64:
                 xbmc.executeJSONRPC(
                     '{"jsonrpc":"2.0","method":"Settings.SetSettingValue","params":{"setting":"filecache.memorysize","value":64},"id":13}'
                 )
@@ -331,7 +377,9 @@ def ensure_kodi_stream_cache() -> bool:
             log(f"Kodi 21+ filecache check notice: {exc}", level="debug")
         return changed
 
-    # Kodi 19 / 20 (e.g. CoreELEC 20.5 Nexus): buffermode=0 buffers 127.0.0.1 and LAN
+    # Kodi 19 / 20 (e.g. CoreELEC 20.5 Nexus):
+    # CACHE_BUFFER_MODE_ALL (1) buffers ALL filesystems including 127.0.0.1, LAN, SMB, NFS, HTTP.
+    # readfactor=4 matches Kodi 21's default (4.0x) and prevents draining P2P sequential buffers.
     try:
         import xml.etree.ElementTree as ET
 
@@ -344,47 +392,89 @@ def ensure_kodi_stream_cache() -> bool:
         if os.path.isfile(adv_path):
             tree = ET.parse(adv_path)
             root = tree.getroot()
+            changed = False
+
             cache_el = root.find("cache")
             if cache_el is None:
                 cache_el = ET.SubElement(root, "cache")
+                changed = True
+
             bm_el = cache_el.find("buffermode")
             if bm_el is None:
                 bm_el = ET.SubElement(cache_el, "buffermode")
-                bm_el.text = "0"
+                bm_el.text = "1"
                 changed = True
-            elif (bm_el.text or "").strip() in ("1", "2", "3"):
-                bm_el.text = "0"
+            elif (bm_el.text or "").strip() in ("0", "2", "3"):
+                bm_el.text = "1"
+                changed = True
+
+            ms_el = cache_el.find("memorysize")
+            if ms_el is None:
+                ms_el = ET.SubElement(cache_el, "memorysize")
+                ms_el.text = "62914560"  # 60 MiB (safe on 1.5-2 GB RAM TV-Boxes)
                 changed = True
             else:
-                changed = False
+                try:
+                    cur_ms = int((ms_el.text or "").strip())
+                    if 0 < cur_ms < 41943040:
+                        ms_el.text = "62914560"
+                        changed = True
+                except ValueError:
+                    pass
 
-            if cache_el.find("memorysize") is None:
-                ms_el = ET.SubElement(cache_el, "memorysize")
-                ms_el.text = "41943040"  # 40 MiB (safe on 1.5-2 GB RAM TV-Boxes)
-                changed = True
-            if cache_el.find("readfactor") is None:
+            rf_el = cache_el.find("readfactor")
+            if rf_el is None:
                 rf_el = ET.SubElement(cache_el, "readfactor")
-                rf_el.text = "15"
+                rf_el.text = "4"
                 changed = True
+            else:
+                try:
+                    cur_rf = float((rf_el.text or "").strip())
+                    if cur_rf <= 0 or cur_rf > 8.0:
+                        rf_el.text = "4"
+                        changed = True
+                except ValueError:
+                    rf_el.text = "4"
+                    changed = True
+
+            net_el = root.find("network")
+            if net_el is None:
+                net_el = ET.SubElement(root, "network")
+            for tag in ("curlclienttimeout", "curllowspeedtime"):
+                t_el = net_el.find(tag)
+                if t_el is None:
+                    t_el = ET.SubElement(net_el, tag)
+                    t_el.text = "60"
+                    changed = True
+                else:
+                    try:
+                        if int((t_el.text or "").strip()) < 60:
+                            t_el.text = "60"
+                            changed = True
+                    except ValueError:
+                        pass
 
             if changed:
                 tmp_adv = adv_path + ".tmp"
                 tree.write(tmp_adv, encoding="utf-8", xml_declaration=False)
                 os.replace(tmp_adv, adv_path)
-                log("Updated Kodi 19/20 advancedsettings.xml <buffermode>0</buffermode> for localhost buffering", level="info")
+                log(
+                    "Updated Kodi 19/20 advancedsettings.xml (<buffermode>1</buffermode>, <readfactor>4</readfactor>, curl>=60s)",
+                    level="info",
+                )
             return changed
 
         # Create minimal, 2 GB-RAM-safe advancedsettings.xml when absent
         default_xml = (
             '<advancedsettings version="1.0">\n'
             '  <cache>\n'
-            '    <buffermode>0</buffermode>\n'
-            '    <memorysize>41943040</memorysize>\n'
-            '    <readfactor>15</readfactor>\n'
+            '    <buffermode>1</buffermode>\n'
+            '    <memorysize>62914560</memorysize>\n'
+            '    <readfactor>4</readfactor>\n'
             '  </cache>\n'
             '  <network>\n'
-            '    <curlclienttimeout>45</curlclienttimeout>\n'
-            '    <curllowspeedtime>45</curllowspeedtime>\n'
+            '    <curlclienttimeout>60</curlclienttimeout>\n'
+            '    <curllowspeedtime>60</curllowspeedtime>\n'
             '  </network>\n'
             '</advancedsettings>\n'
         )
@@ -392,7 +482,7 @@ def ensure_kodi_stream_cache() -> bool:
         with open(tmp_adv, "w", encoding="utf-8") as fh:
             fh.write(default_xml)
         os.replace(tmp_adv, adv_path)
-        log("Created Kodi 19/20 advancedsettings.xml with <buffermode>0</buffermode> (40 MiB cache)", level="info")
+        log("Created Kodi 19/20 advancedsettings.xml with <buffermode>1</buffermode> (60 MiB cache, readfactor=4)", level="info")
         return True
     except Exception as exc:
         log(f"Kodi 19/20 advancedsettings cache check notice: {exc}", level="debug")

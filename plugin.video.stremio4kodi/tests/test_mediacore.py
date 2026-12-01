@@ -397,15 +397,27 @@ class TestMediaCore(unittest.TestCase):
             import xml.etree.ElementTree as ET
             import xbmcvfs
 
+            settings_dir = xbmcvfs.translatePath("special://profile/addon_data/plugin.video.elementum")
+            os.makedirs(settings_dir, exist_ok=True)
+            settings_path = os.path.join(settings_dir, "settings.xml")
+            custom_elem_root = os.path.join(xbmcvfs.translatePath("special://temp/"), "custom_elementum")
+            custom_torrents_dir = os.path.join(custom_elem_root, "torrents")
+            os.makedirs(custom_torrents_dir, exist_ok=True)
+            with open(settings_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f'<settings version="2">'
+                    f'<setting id="connections_limit">50</setting>'
+                    f'<setting id="torrents_path">{custom_torrents_dir}</setting>'
+                    f'</settings>'
+                )
+
             ctx.dependencies.ensure_elementum_config()
-            settings_path = os.path.join(
-                xbmcvfs.translatePath("special://profile/addon_data/plugin.video.elementum"),
-                "settings.xml",
-            )
             tree = ET.parse(settings_path)
             vals = {s.get("id"): s.text for s in tree.getroot().findall("setting")}
             self.assertEqual(vals.get("auto_kodi_buffer_size"), "false")
-            self.assertEqual(vals.get("buffer_size"), "25")
+            self.assertEqual(vals.get("buffer_size"), "35")
+            self.assertEqual(vals.get("buffer_timeout"), "60")
+            self.assertEqual(vals.get("connections_limit"), "120")
             self.assertEqual(vals.get("keep_downloading"), "2")
             self.assertEqual(vals.get("magnet_resolve_timeout"), "45")
             self.assertEqual(vals.get("autoload_torrents"), "false")
@@ -416,15 +428,33 @@ class TestMediaCore(unittest.TestCase):
             h = "46f42952f650b0d0bc2cc8aa5a5edb99118553d9"
             fr_file = os.path.join(torrents_dir, f"{h}.fastresume")
             tor_file = os.path.join(torrents_dir, f"{h}.torrent")
+            parent_file = os.path.join(custom_elem_root, f".{h}.file")
             with open(fr_file, "wb") as f:
                 f.write(b"pausedi1e")
             with open(tor_file, "wb") as f:
                 f.write(b"d8:announce0:e")
+            with open(parent_file, "wb") as f:
+                f.write(b"")
 
             removed = ctx.dependencies.cleanup_elementum_fastresume(h)
-            self.assertEqual(removed, 2)
+            self.assertEqual(removed, 3)
             self.assertFalse(os.path.exists(fr_file))
             self.assertFalse(os.path.exists(tor_file))
+            self.assertFalse(os.path.exists(parent_file))
+
+            # Verify service.py orphaned temp download cleanup works (os imported)
+            import importlib
+            srv_mod = importlib.import_module("service")
+            importlib.reload(srv_mod)
+            dl_dir = xbmcvfs.translatePath("special://temp/elementum_downloads")
+            os.makedirs(dl_dir, exist_ok=True)
+            orphan_mkv = os.path.join(dl_dir, "orphan.mkv")
+            with open(orphan_mkv, "wb") as f:
+                f.write(b"0" * 1024)
+            svc = srv_mod.StremioService()
+            svc._clean_abandoned_torrents()
+            self.assertFalse(os.path.exists(orphan_mkv))
+            svc.cache.close()
 
     def test_dht_strict_title_and_episode_matching_blocks_unrelated_torrents(self):
         from resources.lib.mediacore.models import MediaItem

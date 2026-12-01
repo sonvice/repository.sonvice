@@ -769,7 +769,9 @@ class TestPhase3UX(unittest.TestCase):
         import importlib
         import xml.etree.ElementTree as ET
 
-        # 1. Kodi 20 (e.g. CoreELEC 20.5): upgrades <buffermode>1</buffermode> -> 0 while preserving user memorysize
+        # 1. Kodi 20 (e.g. CoreELEC 20.5): upgrades <buffermode>0</buffermode> -> 1,
+        # clamps aggressive <readfactor>20</readfactor> -> 4, preserves user memorysize,
+        # and ensures >=60s curl timeouts.
         with install_kodi_stubs(
             reload=(
                 "resources.lib.compat",
@@ -787,13 +789,18 @@ class TestPhase3UX(unittest.TestCase):
             adv_path = os.path.join(ctx.env.profile_dir, "advancedsettings.xml")
             with open(adv_path, "w", encoding="utf-8") as fh:
                 fh.write(
-                    '<advancedsettings version="1.0"><cache><buffermode>1</buffermode>'
+                    '<advancedsettings version="1.0"><cache><buffermode>0</buffermode>'
                     '<memorysize>62914560</memorysize><readfactor>20</readfactor></cache></advancedsettings>'
                 )
             self.assertTrue(ctx.dependencies.ensure_kodi_stream_cache())
             root = ET.parse(adv_path).getroot()
-            self.assertEqual(root.findtext("cache/buffermode"), "0")
+            self.assertEqual(root.findtext("cache/buffermode"), "1")
             self.assertEqual(root.findtext("cache/memorysize"), "62914560")
+            self.assertEqual(root.findtext("cache/readfactor"), "4")
+            self.assertEqual(root.findtext("network/curlclienttimeout"), "60")
+            self.assertEqual(root.findtext("network/curllowspeedtime"), "60")
+            # Second pass is idempotent
+            self.assertFalse(ctx.dependencies.ensure_kodi_stream_cache())
 
             # 2. Premature EOF at 5% marks dropped hash, notifies user, and reopens streams on next healthy link
             srv_mod = importlib.import_module("service")
