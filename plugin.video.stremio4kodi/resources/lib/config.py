@@ -434,7 +434,7 @@ class Config(metaclass=_LazyPathMeta):
 
     @staticmethod
     def acestream_engine():
-        return compat.setting_str("acestream_engine", "Plexus")
+        return compat.setting_str("acestream_engine", "Auto")
 
     @staticmethod
     def acestream_engine_host():

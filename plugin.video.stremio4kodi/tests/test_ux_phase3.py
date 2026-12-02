@@ -841,6 +841,121 @@ class TestPhase3UX(unittest.TestCase):
             self.assertIn("[SIN RESPUESTA]", ctx.env.select_dialogs[-1][1][1])
             r.cache.close()
 
+    def test_acestream_auto_engine_fallback_horus_id_and_aceweb_json_flow(self):
+        import http.server
+        import json as _json
+        import socketserver
+        import threading
+
+        state = {"stopped": 0, "ticks": 0}
+
+        class _MockAceHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/webui/api/service"):
+                    body = _json.dumps({"result": {"version": "3.2.17"}, "error": None}).encode()
+                elif self.path.startswith("/ace/getstream"):
+                    port = self.server.server_address[1]
+                    body = _json.dumps({
+                        "response": {
+                            "playback_url": f"http://127.0.0.1:{port}/ace/r/demo/stream",
+                            "stat_url": f"http://127.0.0.1:{port}/ace/stat/demo/stream",
+                            "command_url": f"http://127.0.0.1:{port}/ace/cmd/demo/stream",
+                        },
+                        "error": None,
+                    }).encode()
+                elif self.path.startswith("/ace/stat/"):
+                    state["ticks"] += 1
+                    body = _json.dumps({"response": {"status": "dl", "progress": 100, "peers": 5, "speed_down": 600}}).encode()
+                elif self.path.startswith("/ace/cmd/"):
+                    state["stopped"] += 1
+                    body = b'{"response":"ok","error":null}'
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), _MockAceHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        try:
+            # 1. Legacy Plexus setting without Plexus installed auto-switches to live AceWeb
+            with install_kodi_stubs(
+                reload=(
+                    "resources.lib.compat",
+                    "resources.lib.config",
+                    "resources.lib.cache",
+                    "resources.lib.acestream",
+                    "resources.lib.ui",
+                    "resources.lib.router",
+                    "resources.lib.routes.acestream",
+                ),
+                settings={
+                    "acestream_engine": "Plexus",
+                    "acestream_host": "127.0.0.1",
+                    "acestream_port": str(port),
+                },
+            ) as ctx:
+                import resources.lib.acestream as ace_mod
+                import resources.lib.routes.acestream as ace_route
+
+                self.assertEqual(ace_mod.AceStreamClient.resolve_effective_engine("Plexus"), "AceWeb")
+                self.assertEqual(ace_mod.AceStreamClient.resolve_effective_engine("Auto"), "AceWeb")
+                self.assertEqual(
+                    ace_route._rewrite_aceweb_host("http://127.0.0.1:6878/ace/r/abc", "192.168.1.50"),
+                    "http://192.168.1.50:6878/ace/r/abc",
+                )
+
+                # Horus URL must use id= (not infohash=)
+                horus_url = ace_mod.AceStreamClient.build_play_url("a" * 40, "M+ LaLiga", engine="Horus")
+                self.assertIn("action=play&id=" + ("a" * 40), horus_url)
+                self.assertNotIn("infohash=", horus_url)
+
+                r = ctx.router.Router()
+                r.dispatch([
+                    "plugin://plugin.video.stremio4kodi/",
+                    "42",
+                    f"?action=acestream_play&ace_hash={'a' * 40}&title=M%2B+LaLiga",
+                ])
+                self.assertTrue(any(ok and "/ace/r/demo/stream" in str(getattr(li, "path", "")) for _h, ok, li in ctx.env.resolved_urls))
+                self.assertTrue(r.cache.get("acestream:last_command_url"))
+                r.cache.close()
+
+            # 2. Horus delegation resolves handle cleanly (False) before PlayMedia to avoid unplayable error
+            with install_kodi_stubs(
+                reload=(
+                    "resources.lib.compat",
+                    "resources.lib.config",
+                    "resources.lib.cache",
+                    "resources.lib.acestream",
+                    "resources.lib.ui",
+                    "resources.lib.router",
+                    "resources.lib.routes.acestream",
+                ),
+                settings={"acestream_engine": "Horus"},
+                cond_visibility={"System.AddonIsEnabled(script.module.horus)": True},
+            ) as ctx:
+                r = ctx.router.Router()
+                r.dispatch([
+                    "plugin://plugin.video.stremio4kodi/",
+                    "43",
+                    f"?action=acestream_play&ace_hash={'b' * 40}&title=DAZN+1",
+                ])
+                self.assertTrue(any(h == 43 and ok is False for h, ok, _li in ctx.env.resolved_urls))
+                self.assertTrue(any("plugin://script.module.horus/?action=play&id=" + ("b" * 40) in cmd for cmd in ctx.env.builtins))
+                r.cache.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

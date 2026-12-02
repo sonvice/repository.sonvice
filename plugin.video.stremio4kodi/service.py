@@ -152,6 +152,16 @@ class PlaybackMonitor(xbmc.Player):
             if self.cache.get("_is_launching_playback"):
                 return
             import urllib.request, json
+            # Clean active AceWeb live session (frees Docker/local AceStream Engine peers immediately)
+            try:
+                ace_cmd = self.cache.get("acestream:last_command_url")
+                if ace_cmd:
+                    self.cache.delete("acestream:last_command_url")
+                    urllib.request.urlopen(f"{ace_cmd}?method=stop", timeout=1.5)
+                    log("Stopped active AceStream AceWeb session on playback stop", level="info")
+            except Exception:
+                pass
+
             # Clean active embedded engine torrent session (frees RAM/cache immediately on TV Boxes)
             try:
                 import re

@@ -44,6 +44,13 @@ def manage_engines(router):
     else:
         items.append(("Horus (AceStream): [COLOR red][No Instalado][/COLOR] — Click para Instalar", "install_horus", "DefaultAddonProgram.png"))
 
+    from resources.lib.acestream import AceStreamClient
+    ace_host = Config.acestream_engine_host()
+    ace_port = Config.acestream_engine_port()
+    ace_alive = AceStreamClient.is_aceweb_alive(host=ace_host, port=ace_port, timeout=0.8)
+    ace_status = f"[COLOR lime][Activo ({ace_host}:{ace_port})][/COLOR]" if ace_alive else f"[COLOR yellow][No detectado ({ace_host}:{ace_port})][/COLOR]"
+    items.append((f"AceStream Engine (AceWeb): {ace_status} — Configurar", "settings", "DefaultNetwork.png"))
+
     items.append(("Instalar / Reparar Ambos Motores", "install_both_engines", "DefaultAddonProgram.png"))
 
     torr_alive = router.resolver.is_engine_alive("TorrServer")

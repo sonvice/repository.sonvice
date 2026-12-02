@@ -73,7 +73,7 @@
     <category label="AceStream &amp; Deportes">
         <setting id="acestream_enabled" type="bool" label="Habilitar AceStream / TV en Directo" default="true"/>
         <setting id="acestream_check_health" type="bool" label="Verificar estado de canales (Semáforo)" default="true"/>
-        <setting id="acestream_engine" type="labelenum" label="Motor AceStream" values="Plexus|Horus|AceStream|AceWeb|Elementum" default="Plexus"/>
+        <setting id="acestream_engine" type="labelenum" label="Motor AceStream" values="Auto|AceWeb|Horus|AceStream|Plexus|Elementum" default="Auto"/>
         <setting id="acestream_urls" type="text" label="URLs de canales tradicionales (JSON o M3U, separadas por ;;)" default="https://ipfs.io/ipns/k51qzi5uqu5di462t7j4vu4akwfhvtjhy88qbupktvoacqfqe9uforjvhyi4wr/hashes.json"/>
         <setting id="acestream_host" type="text" label="AceWeb Host / IP" default="127.0.0.1"/>
         <setting id="acestream_port" type="slider" label="Puerto local AceWeb" default="6878" range="1024,1,65535" option="int"/>

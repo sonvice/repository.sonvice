@@ -6,6 +6,7 @@ Playback via: Plexus, Horus, AceStream app (Android), or direct acestream://.
 """
 import re
 import json as jsonlib
+import urllib.request
 from collections import OrderedDict
 
 from resources.lib.config import Config
@@ -290,11 +291,77 @@ class AceStreamClient:
     #  PLAYBACK — Build playable URL for AceStream hash
     # ══════════════════════════════════════════════════════
     @staticmethod
-    def build_play_url(ace_hash, title=""):
-        """Build a playable URL for the given AceStream hash.
-        Uses the configured engine (Plexus, Horus, AceStream app, AceWeb, etc.)
+    def is_aceweb_alive(host=None, port=None, timeout=1.0):
+        """Check whether an AceStream Engine HTTP API is listening on host:port."""
+        h = (host or Config.acestream_engine_host() or "127.0.0.1").strip()
+        p = int(port or Config.acestream_engine_port() or 6878)
+        url = f"http://{h}:{p}/webui/api/service?method=get_version"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "plugin.video.stremio4kodi"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    body = resp.read(4096).decode("utf-8", errors="ignore")
+                    return '"version"' in body or '"result"' in body
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def resolve_effective_engine(configured_engine=None):
         """
-        engine = Config.acestream_engine()
+        Resolve the best working AceStream playback engine for the current device.
+        - 'Auto': prefers live AceWeb HTTP engine (e.g. Docker / local :6878) -> Horus -> Android app -> Plexus.
+        - Missing 'Plexus' (legacy default): automatically falls back to live AceWeb or Horus.
+        - Unreachable 'AceWeb': falls back to Horus if installed (Horus can start its managed engine).
+        """
+        from resources.lib import compat
+
+        engine = (configured_engine or Config.acestream_engine() or "Auto").strip()
+        has_horus = compat.is_addon_enabled("script.module.horus")
+        has_plexus = compat.is_addon_enabled("program.plexus")
+        is_android = False
+        try:
+            import xbmc
+            is_android = bool(xbmc.getCondVisibility("System.Platform.Android"))
+        except Exception:
+            is_android = False
+
+        if engine == "Auto":
+            if AceStreamClient.is_aceweb_alive():
+                return "AceWeb"
+            if has_horus:
+                return "Horus"
+            if is_android:
+                return "AceStream"
+            if has_plexus:
+                return "Plexus"
+            return "AceWeb"
+
+        if engine == "Plexus" and not has_plexus:
+            if AceStreamClient.is_aceweb_alive():
+                log("Plexus not installed; auto-switching AceStream engine to live AceWeb", level="info")
+                return "AceWeb"
+            if has_horus:
+                log("Plexus not installed; auto-switching AceStream engine to Horus", level="info")
+                return "Horus"
+            if is_android:
+                return "AceStream"
+
+        if engine == "AceWeb" and not AceStreamClient.is_aceweb_alive():
+            if has_horus:
+                log("AceWeb engine not reachable; falling back to Horus", level="info")
+                return "Horus"
+
+        return engine
+
+    @staticmethod
+    def build_play_url(ace_hash, title="", engine=None):
+        """Build a playable URL for the given AceStream hash.
+        Uses the configured or resolved engine (AceWeb, Horus, AceStream app, Plexus, Elementum).
+        """
+        engine = (engine or Config.acestream_engine() or "Auto").strip()
+        if engine == "Auto":
+            engine = AceStreamClient.resolve_effective_engine("Auto")
         log(f"AceStream play: engine={engine}, hash={ace_hash[:20]}..., title={title}", level="info")
 
         from urllib.parse import quote
@@ -305,9 +372,9 @@ class AceStreamClient:
                     f"?mode=1&name={quote(title, safe='')}&url={ace_hash}")
 
         elif engine == "Horus":
-            # Horus acestream addon
+            # Horus acestream addon expects Content ID via id= (not torrent infohash=)
             return (f"plugin://script.module.horus/"
-                    f"?action=play&infohash={ace_hash}")
+                    f"?action=play&id={ace_hash}&title={quote(title, safe='')}")
 
         elif engine == "AceStream":
             # AceStream Engine direct (requires acestream:// handler)

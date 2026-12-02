@@ -760,33 +760,63 @@ def _deliver_acestream_item(target_url, title, handle):
         xbmc.Player().play(target_url, li)
 
 
+def _rewrite_aceweb_host(url_str, configured_host):
+    """Rewrite loopback host returned by a remote AceStream engine to configured_host."""
+    if not url_str or not configured_host:
+        return url_str
+    clean_host = configured_host.strip()
+    if clean_host in ("127.0.0.1", "localhost"):
+        return url_str
+    return re.sub(r"^(https?://)(127\.0\.0\.1|localhost)(?=[:/])", rf"\g<1>{clean_host}", url_str)
+
+
 def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
     if handle is None:
         handle = router.handle
 
     try:
         from resources.lib.acestream import AceStreamClient
-        engine = Config.acestream_engine()
-        log(f"AceStream play requested: title={title}, engine={engine}", level="info")
+        configured_engine = Config.acestream_engine()
+        engine = AceStreamClient.resolve_effective_engine(configured_engine)
+        log(f"AceStream play requested: title={title}, configured={configured_engine}, effective={engine}", level="info")
 
         if engine == "Horus" and not compat.is_addon_enabled("script.module.horus"):
             from resources.lib.dependencies import prompt_install_horus
             if not prompt_install_horus():
+                if handle and handle > 0:
+                    xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
                 return
         elif engine == "Elementum" and not compat.is_addon_enabled("plugin.video.elementum"):
             from resources.lib.dependencies import prompt_install_elementum
             if not prompt_install_elementum():
+                if handle and handle > 0:
+                    xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
                 return
+        elif engine == "Plexus" and not compat.is_addon_enabled("program.plexus"):
+            ui.show_notification("Plexus no esta instalado. Usa Auto, AceWeb o Horus en Ajustes.")
+            if handle and handle > 0:
+                xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
+            return
 
-        play_url = AceStreamClient.build_play_url(ace_hash, title)
+        play_url = AceStreamClient.build_play_url(ace_hash, title, engine=engine)
+
+        # Clear any stale VOD playback context so live AceStream stops never trigger VOD resume/reopen
+        try:
+            router.cache.delete("_playback_context")
+        except Exception:
+            pass
 
         if play_url.startswith("plugin://"):
+            if handle and handle > 0:
+                xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
             xbmc.executebuiltin(f'PlayMedia("{play_url}")')
             return
 
         if play_url.startswith("acestream://"):
             try:
                 if xbmc.getCondVisibility("System.Platform.Android"):
+                    if handle and handle > 0:
+                        xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
                     intent_url = (
                         "StartAndroidActivity(org.acestream.media,"
                         "android.intent.action.VIEW,,"
@@ -807,7 +837,7 @@ def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
 
         if play_url.startswith("http"):
             if engine == "AceWeb":
-                host = "127.0.0.1"
+                host = Config.acestream_engine_host() or "127.0.0.1"
                 port = Config.acestream_engine_port()
                 api_url = f"http://{host}:{port}/ace/getstream?id={ace_hash}&format=json"
                 playback_url = None
@@ -831,7 +861,7 @@ def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
                         xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
                     return
 
-                dp.update(10, f"Conectando: {title[:28]}...\nSolicitando emisión al motor AceStream...")
+                dp.update(10, f"Conectando: {title[:28]}...\nSolicitando emision al motor AceStream...")
 
                 try:
                     req = urllib.request.Request(api_url, headers={"User-Agent": "plugin.video.stremio4kodi"})
@@ -847,13 +877,19 @@ def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
                                     xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
                                 return
                             resp_obj = data.get("response") or {}
-                            playback_url = resp_obj.get("playback_url")
-                            stat_url = resp_obj.get("stat_url")
-                            command_url = resp_obj.get("command_url")
+                            playback_url = _rewrite_aceweb_host(resp_obj.get("playback_url"), host)
+                            stat_url = _rewrite_aceweb_host(resp_obj.get("stat_url"), host)
+                            command_url = _rewrite_aceweb_host(resp_obj.get("command_url"), host)
                             if command_url:
                                 router.cache.set("acestream:last_command_url", command_url, ttl=3600)
                 except Exception as ex:
-                    log(f"AceStream JSON endpoint failed ({ex}), falling back to direct URL", level="warning")
+                    log(f"AceStream JSON endpoint failed ({ex}), checking engine availability", level="warning")
+                    if not AceStreamClient.is_aceweb_alive(host=host, port=port, timeout=1.0):
+                        dp.close()
+                        ui.show_notification(f"Motor AceStream no responde en {host}:{port}")
+                        if handle and handle > 0:
+                            xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
+                        return
 
                 if stat_url and playback_url:
                     start_t = time.time()
@@ -868,15 +904,15 @@ def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
                             peers = sdata.get("peers", 0)
                             spd = sdata.get("speed_down", 0)
 
-                            if st == "dl":
+                            if st == "dl" or prog >= 100:
                                 ready = True
                                 break
                             elif st == "prebuf":
-                                dp.update(prog, f"Almacenando búfer P2P: {prog}%\nPeers conectados: {peers}  |  Descarga: {spd} KB/s")
+                                dp.update(max(12, prog), f"Almacenando bufer P2P: {prog}%\nPeers conectados: {peers}  |  Descarga: {spd} KB/s")
                             elif st == "check":
-                                dp.update(prog, f"Verificando fragmentos de vídeo...\nPeers conectados: {peers}")
+                                dp.update(15, f"Verificando fragmentos de video...\nPeers conectados: {peers}")
                             else:
-                                dp.update(prog, f"Buscando peers P2P...\nPeers conectados: {peers}  |  Descarga: {spd} KB/s")
+                                dp.update(10, f"Buscando peers P2P...\nPeers conectados: {peers}  |  Descarga: {spd} KB/s")
                         except Exception as ex:
                             log(f"AceStream stat error: {ex}", level="warning")
                         if compat.wait_for_abort(0.35):
@@ -892,11 +928,18 @@ def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
                                 urllib.request.urlopen(f"{command_url}?method=stop", timeout=1.5)
                             except Exception:
                                 pass
+                            router.cache.delete("acestream:last_command_url")
                         if handle and handle > 0:
                             xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
                         return
 
                     if not ready:
+                        if command_url:
+                            try:
+                                urllib.request.urlopen(f"{command_url}?method=stop", timeout=1.5)
+                            except Exception:
+                                pass
+                            router.cache.delete("acestream:last_command_url")
                         ui.show_notification("Tiempo agotado: pocos peers en la red.")
                         log("AceStream prebuffering timed out", level="warning")
                         if handle and handle > 0:
