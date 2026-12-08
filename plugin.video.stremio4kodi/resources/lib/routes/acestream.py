@@ -31,7 +31,7 @@ def get_manual_acestream_history():
     return []
 
 
-def add_manual_acestream_history(ace_hash, title=""):
+def add_manual_acestream_history(ace_hash, title="", hash_type="id"):
     try:
         data_dir = compat.addon_profile_dir()
         history_file = os.path.join(data_dir, "acestream_history.json")
@@ -49,6 +49,7 @@ def add_manual_acestream_history(ace_hash, title=""):
         items = [it for it in items if it.get("hash", "").lower() != clean_hash]
         new_item = {
             "hash": clean_hash,
+            "hash_type": hash_type or "id",
             "title": title or f"Hash {clean_hash[:8]}...{clean_hash[-6:]}",
             "timestamp": time.time(),
         }
@@ -196,6 +197,15 @@ def acestream(router):
             is_folder=False,
             is_playable=False,
         )
+        ui.add_directory_item(
+            handle=router.handle,
+            label="[COLOR cyan]Enviar hash AceStream desde el movil (QR)[/COLOR]",
+            action="acestream_manual_qr",
+            base_url=router.base_url,
+            icon="DefaultNetwork.png",
+            is_folder=False,
+            is_playable=False,
+        )
         for item in get_manual_acestream_history():
             h_hash = item.get("hash", "")
             short_hash = f"{h_hash[:8]}...{h_hash[-6:]}"
@@ -209,6 +219,7 @@ def acestream(router):
                 action="acestream_play",
                 base_url=router.base_url,
                 ace_hash=h_hash,
+                hash_type=item.get("hash_type", "id"),
                 title=f"Historial ({short_hash})",
                 manual="1",
                 icon="DefaultVideo.png",
@@ -255,14 +266,54 @@ def acestream(router):
         ui.end_directory(router.handle)
 
 
+def _render_acestream_channel_list(router, channels, ace_client, show_country=True, show_category=True):
+    health = {}
+    try:
+        health = ace_client.check_channels_health(channels)
+    except Exception as e:
+        log(f"AceStream health check error: {e}", level="debug")
+
+    for ch in channels:
+        title = ch.get("title", "Canal")
+        ace_hash = ch.get("hash", "")
+        country = ch.get("country", "")
+        category = ch.get("category", "")
+        dot = _health_dot(health.get(ace_hash))
+        meta_parts = []
+        if show_country and country:
+            meta_parts.append(country)
+        if show_category and category:
+            meta_parts.append(category)
+        meta_tag = f" [COLOR skyblue][{' | '.join(meta_parts)}][/COLOR]" if meta_parts else ""
+        label = f"{dot}[B]{title}[/B]{meta_tag}"
+
+        ui.add_directory_item(
+            handle=router.handle,
+            label=label,
+            action="acestream_play",
+            base_url=router.base_url,
+            poster=ch.get("logo", ""),
+            ace_hash=ace_hash,
+            hash_type=ch.get("hash_type", "id"),
+            title=title,
+            is_folder=False,
+            icon="DefaultPVRTVChannels.png",
+        )
+
+
 def acestream_traditional(router):
     try:
         from resources.lib.acestream import AceStreamClient
-        ace = AceStreamClient()
+        from resources.lib.acestream_catalog import (
+            enrich_channel,
+            get_categories,
+            get_countries,
+        )
 
+        ace = AceStreamClient()
         channels = router.cache.get("acestream:channels")
         if not channels:
-            ui.show_notification("Descargando canales IPFS...", time=2500)
+            ui.show_notification("Cargando canales AceStream...", time=2500)
             channels = ace.fetch_channels()
 
         if not channels:
@@ -270,30 +321,294 @@ def acestream_traditional(router):
             ui.end_directory(router.handle)
             return
 
+        channels = [enrich_channel(ch) for ch in channels]
+        countries = get_countries(channels)
+        categories = get_categories(channels)
         total = len(channels)
+
         ui.add_directory_item(
             handle=router.handle,
-            label=f"[B]Todos los canales ({total})[/B]",
-            action="acestream_all",
+            label="[B][COLOR yellow]Buscar canal en esta lista[/COLOR][/B]",
+            action="acestream_search",
             base_url=router.base_url,
-            icon="DefaultPVRTVChannels.png",
+            icon="DefaultAddonsSearch.png",
         )
 
-        for group in ace.get_groups(channels):
+        es_entry = next((c for c in countries if c["name"] == "Espana"), None)
+        if es_entry:
             ui.add_directory_item(
                 handle=router.handle,
-                label=f"{group['name']} ({group['count']})",
-                action="acestream_group",
+                label=f"[B][COLOR lightgreen]Espana ({es_entry['count']})[/COLOR][/B]",
+                action="acestream_country",
                 base_url=router.base_url,
-                poster=group.get("logo", ""),
-                group_name=group["name"],
-                icon="DefaultFolder.png",
+                country="Espana",
+                icon="DefaultCountry.png",
             )
+
+        sports_entry = next((c for c in categories if c["name"] == "Deportes"), None)
+        if sports_entry:
+            ui.add_directory_item(
+                handle=router.handle,
+                label=f"[B][COLOR gold]Deportes ({sports_entry['count']})[/COLOR][/B]",
+                action="acestream_category",
+                base_url=router.base_url,
+                category="Deportes",
+                icon="DefaultPVRTVChannels.png",
+            )
+
+        ui.add_directory_item(
+            handle=router.handle,
+            label=f"[B][COLOR deepskyblue]Explorar por Pais ({len(countries)} paises)[/COLOR][/B]",
+            action="acestream_countries",
+            base_url=router.base_url,
+            icon="DefaultCountry.png",
+        )
+        ui.add_directory_item(
+            handle=router.handle,
+            label=f"[B][COLOR lightblue]Explorar por Categoria ({len(categories)} categorias)[/COLOR][/B]",
+            action="acestream_categories",
+            base_url=router.base_url,
+            icon="DefaultGenre.png",
+        )
+        ui.add_directory_item(
+            handle=router.handle,
+            label=f"Todos los canales ({total})",
+            action="acestream_all",
+            base_url=router.base_url,
+            icon="DefaultFolder.png",
+        )
 
         ui.end_directory(router.handle)
     except Exception as e:
         log(f"AceStream traditional error: {e}", level="error")
         ui.show_notification(sanitize_user_error(e, "Error cargando lista tradicional."))
+        ui.end_directory(router.handle)
+
+
+def acestream_countries(router):
+    try:
+        from resources.lib.acestream import AceStreamClient
+        from resources.lib.acestream_catalog import enrich_channel, get_countries
+
+        channels = [enrich_channel(ch) for ch in AceStreamClient().fetch_channels()]
+        if not channels:
+            ui.show_notification("No hay canales disponibles.")
+            ui.end_directory(router.handle)
+            return
+
+        ui.add_directory_item(
+            handle=router.handle,
+            label="[COLOR yellow]Buscar en todos los paises[/COLOR]",
+            action="acestream_search",
+            base_url=router.base_url,
+            icon="DefaultAddonsSearch.png",
+        )
+
+        for entry in get_countries(channels):
+            name = entry["name"]
+            count = entry["count"]
+            label = f"[B][COLOR lightgreen]{name} ({count})[/COLOR][/B]" if name == "Espana" else f"{name} ({count})"
+            ui.add_directory_item(
+                handle=router.handle,
+                label=label,
+                action="acestream_country",
+                base_url=router.base_url,
+                country=name,
+                icon="DefaultCountry.png",
+            )
+
+        ui.end_directory(router.handle)
+    except Exception as e:
+        log(f"AceStream countries error: {e}", level="error")
+        ui.show_notification("Error cargando paises.")
+        ui.end_directory(router.handle)
+
+
+def acestream_country(router):
+    try:
+        from resources.lib.acestream import AceStreamClient
+        from resources.lib.acestream_catalog import (
+            enrich_channel,
+            filter_and_rank_channels,
+            get_categories,
+        )
+
+        country = router.params.get("country", "")
+        show_all = router.params.get("show_all") == "1"
+        ace = AceStreamClient()
+        channels = [enrich_channel(ch) for ch in ace.fetch_channels()]
+        country_channels = filter_and_rank_channels(channels, country=country)
+
+        if not country_channels:
+            ui.show_notification(f"No hay canales en {country}.")
+            ui.end_directory(router.handle)
+            return
+
+        ui.add_directory_item(
+            handle=router.handle,
+            label=f"[COLOR yellow]Buscar en {country}[/COLOR]",
+            action="acestream_search",
+            base_url=router.base_url,
+            country=country,
+            icon="DefaultAddonsSearch.png",
+        )
+
+        cats = get_categories(country_channels)
+        if not show_all and len(country_channels) > 20 and len(cats) > 1:
+            ui.add_directory_item(
+                handle=router.handle,
+                label=f"[B]Ver todos de {country} ({len(country_channels)})[/B]",
+                action="acestream_country",
+                base_url=router.base_url,
+                country=country,
+                show_all="1",
+                icon="DefaultPVRTVChannels.png",
+            )
+            for cat in cats:
+                ui.add_directory_item(
+                    handle=router.handle,
+                    label=f"{cat['name']} ({cat['count']})",
+                    action="acestream_category",
+                    base_url=router.base_url,
+                    country=country,
+                    category=cat["name"],
+                    icon=cat.get("icon", "DefaultGenre.png"),
+                )
+            ui.end_directory(router.handle)
+            return
+
+        _render_acestream_channel_list(router, country_channels, ace, show_country=False, show_category=True)
+        ui.end_directory(router.handle, content_type="videos")
+    except Exception as e:
+        log(f"AceStream country error: {e}", level="error")
+        ui.show_notification("Error cargando pais.")
+        ui.end_directory(router.handle)
+
+
+def acestream_categories(router):
+    try:
+        from resources.lib.acestream import AceStreamClient
+        from resources.lib.acestream_catalog import enrich_channel, get_categories
+
+        channels = [enrich_channel(ch) for ch in AceStreamClient().fetch_channels()]
+        if not channels:
+            ui.show_notification("No hay canales disponibles.")
+            ui.end_directory(router.handle)
+            return
+
+        ui.add_directory_item(
+            handle=router.handle,
+            label="[COLOR yellow]Buscar en todas las categorias[/COLOR]",
+            action="acestream_search",
+            base_url=router.base_url,
+            icon="DefaultAddonsSearch.png",
+        )
+
+        for cat in get_categories(channels):
+            name = cat["name"]
+            count = cat["count"]
+            label = f"[B][COLOR gold]{name} ({count})[/COLOR][/B]" if name == "Deportes" else f"{name} ({count})"
+            ui.add_directory_item(
+                handle=router.handle,
+                label=label,
+                action="acestream_category",
+                base_url=router.base_url,
+                category=name,
+                icon=cat.get("icon", "DefaultGenre.png"),
+            )
+
+        ui.end_directory(router.handle)
+    except Exception as e:
+        log(f"AceStream categories error: {e}", level="error")
+        ui.show_notification("Error cargando categorias.")
+        ui.end_directory(router.handle)
+
+
+def acestream_category_countries(router):
+    try:
+        from resources.lib.acestream import AceStreamClient
+        from resources.lib.acestream_catalog import (
+            enrich_channel,
+            filter_and_rank_channels,
+            get_countries,
+        )
+
+        category = router.params.get("category", "")
+        channels = [enrich_channel(ch) for ch in AceStreamClient().fetch_channels()]
+        cat_channels = filter_and_rank_channels(channels, category=category)
+
+        if not cat_channels:
+            ui.show_notification(f"No hay canales en {category}.")
+            ui.end_directory(router.handle)
+            return
+
+        for entry in get_countries(cat_channels):
+            name = entry["name"]
+            count = entry["count"]
+            label = f"[B][COLOR lightgreen]{name} ({count})[/COLOR][/B]" if name == "Espana" else f"{name} ({count})"
+            ui.add_directory_item(
+                handle=router.handle,
+                label=label,
+                action="acestream_category",
+                base_url=router.base_url,
+                country=name,
+                category=category,
+                icon="DefaultCountry.png",
+            )
+
+        ui.end_directory(router.handle)
+    except Exception as e:
+        log(f"AceStream category countries error: {e}", level="error")
+        ui.show_notification("Error filtrando por pais.")
+        ui.end_directory(router.handle)
+
+
+def acestream_category(router):
+    try:
+        from resources.lib.acestream import AceStreamClient
+        from resources.lib.acestream_catalog import (
+            enrich_channel,
+            filter_and_rank_channels,
+            get_countries,
+        )
+
+        category = router.params.get("category", "")
+        country = router.params.get("country", "")
+        ace = AceStreamClient()
+        channels = [enrich_channel(ch) for ch in ace.fetch_channels()]
+        filtered = filter_and_rank_channels(channels, country=country, category=category)
+
+        if not filtered:
+            ui.show_notification(f"No hay canales en {category}.")
+            ui.end_directory(router.handle)
+            return
+
+        scope = f"{country} - {category}" if country else category
+        ui.add_directory_item(
+            handle=router.handle,
+            label=f"[COLOR yellow]Buscar en {scope}[/COLOR]",
+            action="acestream_search",
+            base_url=router.base_url,
+            country=country,
+            category=category,
+            icon="DefaultAddonsSearch.png",
+        )
+
+        if not country and len(filtered) > 20 and len(get_countries(filtered)) > 1:
+            ui.add_directory_item(
+                handle=router.handle,
+                label=f"[COLOR deepskyblue]Filtrar {category} por Pais[/COLOR]",
+                action="acestream_category_countries",
+                base_url=router.base_url,
+                category=category,
+                icon="DefaultCountry.png",
+            )
+
+        _render_acestream_channel_list(router, filtered, ace, show_country=not bool(country), show_category=False)
+        ui.end_directory(router.handle, content_type="videos")
+    except Exception as e:
+        log(f"AceStream category error: {e}", level="error")
+        ui.show_notification("Error cargando categoria.")
         ui.end_directory(router.handle)
 
 
@@ -332,6 +647,7 @@ def acestream_group(router):
                 base_url=router.base_url,
                 poster=ch.get("logo", ""),
                 ace_hash=ace_hash,
+                hash_type=ch.get("hash_type", "id"),
                 title=title,
                 is_folder=False,
                 icon="DefaultPVRTVChannels.png",
@@ -371,6 +687,7 @@ def acestream_all(router):
                 base_url=router.base_url,
                 poster=ch.get("logo", ""),
                 ace_hash=ace_hash,
+                hash_type=ch.get("hash_type", "id"),
                 title=title,
                 is_folder=False,
                 icon="DefaultPVRTVChannels.png",
@@ -578,6 +895,7 @@ def acestream_agenda_event(router):
                 action="acestream_play",
                 base_url=router.base_url,
                 ace_hash=ace_hash,
+                hash_type=s.get("hash_type", "id"),
                 title=title,
                 plot=plot,
                 is_folder=False,
@@ -665,6 +983,7 @@ def acestream_trends(router):
                 action="acestream_play",
                 base_url=router.base_url,
                 ace_hash=ace_hash,
+                hash_type=ch.get("hash_type", "id"),
                 title=title,
                 plot=plot,
                 is_folder=False,
@@ -681,12 +1000,20 @@ def acestream_trends(router):
 def acestream_search(router):
     try:
         from resources.lib.acestream import AceStreamClient
+        from resources.lib.acestream_catalog import enrich_channel, filter_and_rank_channels
         from resources.lib.acestream_search import AceStreamSearchClient
+
+        country = router.params.get("country", "").strip()
+        category = router.params.get("category", "").strip()
+        scope_parts = [p for p in (country, category) if p]
+        scope_label = " / ".join(scope_parts)
 
         query = router.params.get("query", "").strip()
         if not query:
-            query = ui.show_input("Buscar canal o evento (ej: LaLiga, DAZN, F1, Champions...)")
+            prompt = f"Buscar en {scope_label}" if scope_label else "Buscar canal o evento (ej: LaLiga, DAZN, F1, Movistar...)"
+            query = ui.show_input(prompt)
             if not query:
+                ui.end_directory(router.handle, succeeded=False)
                 return
 
         force_refresh = bool(router.params.get("refresh") == "1")
@@ -695,16 +1022,28 @@ def acestream_search(router):
             ui.show_notification(f"Buscando: {query}...", time=2000)
 
         channels = AceStreamSearchClient().search(query, force_refresh=force_refresh)
+        channels = [enrich_channel(ch) for ch in channels]
+        if country or category:
+            channels = filter_and_rank_channels(channels, country=country, category=category, query=query)
+
         if not channels:
-            ui.show_notification("No se encontraron emisiones activas para esa búsqueda.")
+            msg = f"Sin resultados para '{query}' en {scope_label}." if scope_label else "No se encontraron emisiones activas para esa busqueda."
+            ui.show_notification(msg)
             ui.end_directory(router.handle)
             return
 
+        new_search_label = (
+            f"[COLOR yellow]Nueva busqueda en {scope_label} (Actual: {query})[/COLOR]"
+            if scope_label
+            else f"[COLOR yellow]Nueva busqueda (Actual: {query})[/COLOR]"
+        )
         ui.add_directory_item(
             handle=router.handle,
-            label=f"[COLOR yellow]Nueva búsqueda (Actual: {query})[/COLOR]",
+            label=new_search_label,
             action="acestream_search",
             base_url=router.base_url,
+            country=country,
+            category=category,
             icon="DefaultAddonsSearch.png",
             is_folder=True,
         )
@@ -719,14 +1058,18 @@ def acestream_search(router):
             ace_hash = ch.get("hash", "")
             title = ch.get("title", "Canal")
             source = ch.get("source", "")
+            ch_country = ch.get("country", "")
+            ch_cat = ch.get("category", "")
             ups = ch.get("ups", 0)
             downs = ch.get("downs", 0)
 
             status = health.get(ace_hash)
             dot = "[COLOR lightgreen]● [/COLOR]" if status == "online" else ("[COLOR red]○ [/COLOR]" if status == "offline" else "")
             karma = f" [COLOR lightgreen]+{ups}[/COLOR]/[COLOR red]-{downs}[/COLOR]" if (ups or downs) else ""
+            meta_parts = [p for p in (ch_country, ch_cat) if p]
+            meta_tag = f" [COLOR skyblue][{' | '.join(meta_parts)}][/COLOR]" if meta_parts else ""
             src_tag = f" [COLOR grey][{source}][/COLOR]" if source else ""
-            label = f"{dot}[B]{title}[/B]{karma}{src_tag}"
+            label = f"{dot}[B]{title}[/B]{meta_tag}{karma}{src_tag}"
 
             ui.add_directory_item(
                 handle=router.handle,
@@ -734,6 +1077,7 @@ def acestream_search(router):
                 action="acestream_play",
                 base_url=router.base_url,
                 ace_hash=ace_hash,
+                hash_type=ch.get("hash_type", "id"),
                 title=title,
                 is_folder=False,
                 icon="DefaultPVRTVChannels.png",
@@ -742,7 +1086,7 @@ def acestream_search(router):
         ui.end_directory(router.handle, content_type="videos")
     except Exception as e:
         log(f"AceStream search error: {e}", level="error")
-        ui.show_notification(sanitize_user_error(e, "Error en la búsqueda AceStream."))
+        ui.show_notification(sanitize_user_error(e, "Error en la busqueda AceStream."))
         ui.end_directory(router.handle)
 
 
@@ -770,7 +1114,7 @@ def _rewrite_aceweb_host(url_str, configured_host):
     return re.sub(r"^(https?://)(127\.0\.0\.1|localhost)(?=[:/])", rf"\g<1>{clean_host}", url_str)
 
 
-def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
+def play_acestream_hash(router, ace_hash, title="AceStream", handle=None, hash_type="id"):
     if handle is None:
         handle = router.handle
 
@@ -778,7 +1122,8 @@ def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
         from resources.lib.acestream import AceStreamClient
         configured_engine = Config.acestream_engine()
         engine = AceStreamClient.resolve_effective_engine(configured_engine)
-        log(f"AceStream play requested: title={title}, configured={configured_engine}, effective={engine}", level="info")
+        param_name = "infohash" if str(hash_type).lower() == "infohash" else "id"
+        log(f"AceStream play requested: title={title}, configured={configured_engine}, effective={engine}, type={param_name}", level="info")
 
         if engine == "Horus" and not compat.is_addon_enabled("script.module.horus"):
             from resources.lib.dependencies import prompt_install_horus
@@ -798,7 +1143,7 @@ def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
                 xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
             return
 
-        play_url = AceStreamClient.build_play_url(ace_hash, title, engine=engine)
+        play_url = AceStreamClient.build_play_url(ace_hash, title, engine=engine, hash_type=hash_type)
 
         # Clear any stale VOD playback context so live AceStream stops never trigger VOD resume/reopen
         try:
@@ -839,7 +1184,7 @@ def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
             if engine == "AceWeb":
                 host = Config.acestream_engine_host() or "127.0.0.1"
                 port = Config.acestream_engine_port()
-                api_url = f"http://{host}:{port}/ace/getstream?id={ace_hash}&format=json"
+                api_url = f"http://{host}:{port}/ace/getstream?{param_name}={ace_hash}&format=json"
                 playback_url = None
                 stat_url = None
                 command_url = None
@@ -965,6 +1310,7 @@ def play_acestream_hash(router, ace_hash, title="AceStream", handle=None):
 def acestream_play(router):
     try:
         ace_hash = router.params.get("ace_hash", "")
+        hash_type = router.params.get("hash_type", "id")
         title = router.params.get("title", "AceStream")
 
         if not ace_hash:
@@ -974,14 +1320,25 @@ def acestream_play(router):
             return
 
         if router.params.get("manual") == "1":
-            add_manual_acestream_history(ace_hash, title)
+            add_manual_acestream_history(ace_hash, title, hash_type=hash_type)
 
-        play_acestream_hash(router, ace_hash, title, handle=router.handle)
+        play_acestream_hash(router, ace_hash, title, handle=router.handle, hash_type=hash_type)
     except Exception as e:
         log(f"AceStream play error: {e}", level="error")
         ui.show_notification(sanitize_user_error(e, "Error al iniciar AceStream."))
         if router.handle and router.handle > 0:
             xbmcplugin.setResolvedUrl(router.handle, False, xbmcgui.ListItem())
+
+
+def _extract_acestream_hash_and_type(text):
+    if not text:
+        return "", "id"
+    cleaned = str(text).strip().strip("\"'")
+    ih_match = re.search(r"infohash=([a-fA-F0-9]{40})", cleaned, re.I)
+    if ih_match:
+        return ih_match.group(1).lower(), "infohash"
+    match = re.search(r"([a-fA-F0-9]{40})", cleaned)
+    return (match.group(1).lower(), "id") if match else ("", "id")
 
 
 def acestream_manual(router):
@@ -990,18 +1347,40 @@ def acestream_manual(router):
         if not text:
             return
 
-        text = text.strip().strip("\"'")
-        match = re.search(r"([a-fA-F0-9]{40})", text)
-        if not match:
+        ace_hash, hash_type = _extract_acestream_hash_and_type(text)
+        if not ace_hash:
             ui.show_notification("Formato no valido. Usa un hash de 40 chars o acestream://")
             return
 
-        ace_hash = match.group(1).lower()
-        add_manual_acestream_history(ace_hash, "AceStream Manual")
-        play_acestream_hash(router, ace_hash, "AceStream Manual", handle=None)
+        add_manual_acestream_history(ace_hash, "AceStream Manual", hash_type=hash_type)
+        play_acestream_hash(router, ace_hash, "AceStream Manual", handle=None, hash_type=hash_type)
     except Exception as e:
         log(f"AceStream manual error: {e}", level="error")
         ui.show_notification(sanitize_user_error(e, "Error iniciando AceStream manual."))
+
+
+def acestream_manual_qr(router):
+    try:
+        from resources.lib.websetup.lan_input import prompt_text_via_qr
+
+        text = prompt_text_via_qr(
+            title="Enviar enlace AceStream",
+            prompt_label="Pega un enlace acestream://, URL getstream o un hash de 40 caracteres desde tu movil o navegador:",
+            placeholder="acestream://0123456789abcdef...",
+        )
+        if not text:
+            return
+
+        ace_hash, hash_type = _extract_acestream_hash_and_type(text)
+        if not ace_hash:
+            ui.show_notification("Formato no valido. Usa un hash de 40 chars o acestream://")
+            return
+
+        add_manual_acestream_history(ace_hash, "AceStream QR", hash_type=hash_type)
+        play_acestream_hash(router, ace_hash, "AceStream QR", handle=None, hash_type=hash_type)
+    except Exception as e:
+        log(f"AceStream manual QR error: {e}", level="error")
+        ui.show_notification(sanitize_user_error(e, "Error iniciando AceStream por QR."))
 
 
 def acestream_clear_history(router):

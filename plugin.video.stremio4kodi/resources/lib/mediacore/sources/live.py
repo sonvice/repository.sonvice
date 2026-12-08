@@ -30,8 +30,10 @@ class LiveAceStreamSource(BaseSource):
         releases: List[StreamRelease] = []
 
         for r in results:
-            content_id = r.get("content_id") or ""
-            name = r.get("name") or "Canal AceStream"
+            content_id = (r.get("hash") or r.get("content_id") or "").strip().lower()
+            if not content_id:
+                continue
+            name = r.get("title") or r.get("name") or "Canal AceStream"
             source = r.get("source") or "AceStream"
             bitrate = r.get("bitrate") or ""
 

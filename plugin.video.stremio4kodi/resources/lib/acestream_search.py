@@ -8,16 +8,21 @@ Integrates:
 import re
 import json
 import socket
+import unicodedata
+import urllib.error
 import urllib.request
 import urllib.parse
+from resources.lib.acestream_catalog import enrich_channel, filter_and_rank_channels
 from resources.lib.cache import CacheDB
 from resources.lib.fanout import collect_bounded
 from resources.lib.logger import log
+from resources.lib.textutil import clean_text
 
 # Known Cloudflare Anycast IPs for search-ace.stream (used as DoH fallback)
 CF_FALLBACK_IPS = ["104.21.44.190", "172.67.203.60"]
 DNS_CACHE = {"search-ace.stream": "104.21.44.190"}
 _dns_patched = False
+_search_ace_cf_warned = False
 
 SPORTS_KEYWORDS = [
     "futbol", "football", "laliga", "liga", "deport", "movistar", "dazn", "sport",
@@ -119,11 +124,20 @@ class AceStreamSearchClient:
         t = title.lower()
         return any(k in t for k in SPORTS_KEYWORDS)
 
+    @staticmethod
+    def _normalize_text(text):
+        """Lowercase and strip accents for accent-insensitive channel matching."""
+        if not text:
+            return ""
+        nfkd = unicodedata.normalize("NFKD", str(text))
+        return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+
     # ══════════════════════════════════════════════════════
     #  SOURCE 1: search-ace.stream (JSON API)
     # ══════════════════════════════════════════════════════
     def fetch_search_ace(self, query, timeout=4):
         """Query search-ace.stream JSON API."""
+        global _search_ace_cf_warned
         _init_dns_bypass()
         try:
             url = f"https://search-ace.stream/search?query={urllib.parse.quote(query)}"
@@ -156,6 +170,19 @@ class AceStreamSearchClient:
                                 "date": "",
                             })
                     return results
+        except urllib.error.HTTPError as e:
+            cf_mitigated = e.headers.get("cf-mitigated", "") if getattr(e, "headers", None) else ""
+            if e.code == 403 and (cf_mitigated or "cloudflare" in str(e.headers.get("Server", "")).lower()):
+                if not _search_ace_cf_warned:
+                    _search_ace_cf_warned = True
+                    log(
+                        f"AceStreamSearch: search-ace.stream blocked by Cloudflare challenge (HTTP 403, cf-mitigated={cf_mitigated or 'yes'})",
+                        level="warning",
+                    )
+                else:
+                    log(f"AceStreamSearch: search-ace.stream HTTP 403 for '{query}'", level="debug")
+            else:
+                log(f"AceStreamSearch: search-ace.stream HTTP {e.code} for '{query}': {e}", level="warning")
         except Exception as e:
             log(f"AceStreamSearch: search-ace.stream query '{query}' failed: {e}", level="debug")
         return []
@@ -224,11 +251,40 @@ class AceStreamSearchClient:
         return []
 
     # ══════════════════════════════════════════════════════
+    #  SOURCE 3: Configured IPFS / M3U / JSON lists (acestream_urls)
+    # ══════════════════════════════════════════════════════
+    def fetch_configured_lists(self, query="", force_refresh=False):
+        """Search channels from configured IPFS/JSON/M3U lists (acestream_urls + bundled playlist)."""
+        try:
+            from resources.lib.acestream import AceStreamClient
+
+            channels = AceStreamClient().fetch_channels(force_refresh=force_refresh)
+            if not channels:
+                return []
+
+            matched = filter_and_rank_channels(channels, query=query) if query else channels
+            results = []
+            for ch in matched:
+                enriched = enrich_channel(ch)
+                h = str(enriched.get("hash", "")).strip().lower()
+                if not h or len(h) != 40:
+                    continue
+                enriched["source"] = "Lista IPFS/M3U"
+                enriched.setdefault("ups", 0)
+                enriched.setdefault("downs", 0)
+                enriched.setdefault("date", "")
+                results.append(enriched)
+            return results
+        except Exception as e:
+            log(f"AceStreamSearch: configured list search failed: {e}", level="warning")
+        return []
+
+    # ══════════════════════════════════════════════════════
     #  TRENDING SPORTS (Fútbol & Deportes en directo)
     # ══════════════════════════════════════════════════════
     def get_trending_sports(self, force_refresh=False):
-        """Fetch real-time trending sports channels from both sources.
-        Combines top-voted active channels from acestreamid.com and key sports queries from search-ace.stream.
+        """Fetch real-time trending sports channels from all available sources.
+        Combines acestreamid.com, search-ace.stream, and configured IPFS/M3U lists.
         """
         cache_key = "acestream:trends:sports"
         if not force_refresh:
@@ -239,7 +295,10 @@ class AceStreamSearchClient:
         all_channels = []
         queries = ["sport", "dazn", "laliga"]
 
-        tasks = [(self.fetch_acestreamid, "")] + [(self.fetch_search_ace, q) for q in queries]
+        tasks = (
+            [(self.fetch_acestreamid, ""), (self.fetch_configured_lists, "")]
+            + [(self.fetch_search_ace, q) for q in queries]
+        )
         batches = collect_bounded(
             lambda pair: pair[0](pair[1]),
             tasks,
@@ -277,7 +336,7 @@ class AceStreamSearchClient:
     #  SEARCH — Multi-source concurrent query
     # ══════════════════════════════════════════════════════
     def search(self, query, force_refresh=False):
-        """Search active channels across search-ace.stream and acestreamid.com."""
+        """Search active channels across configured IPFS/M3U lists, search-ace.stream, and acestreamid.com."""
         clean_q = query.strip()
         if not clean_q:
             return []
@@ -289,17 +348,21 @@ class AceStreamSearchClient:
                 return cached
 
         results = []
-        tasks = [(self.fetch_search_ace, clean_q), (self.fetch_acestreamid, clean_q)]
+        tasks = [
+            (self.fetch_configured_lists, clean_q),
+            (self.fetch_search_ace, clean_q),
+            (self.fetch_acestreamid, clean_q),
+        ]
         batches = collect_bounded(
             lambda pair: pair[0](pair[1]),
             tasks,
-            max_workers=2,
+            max_workers=3,
             on_error=lambda _pair, exc: log(f"AceStreamSearch: search worker error: {exc}", level="warning"),
         )
         for batch in batches:
             results.extend(batch)
 
-        # Deduplicate by hash
+        # Deduplicate by hash and enrich with country/category
         seen_hashes = set()
         unique = []
         for ch in results:
@@ -307,14 +370,10 @@ class AceStreamSearchClient:
             if not h or h in seen_hashes:
                 continue
             seen_hashes.add(h)
-            unique.append(ch)
+            unique.append(enrich_channel(ch))
 
-        # Sort: positive votes first, then title
-        def sort_key(item):
-            score = item.get("ups", 0) - item.get("downs", 0)
-            return (-score, item.get("title", "").lower())
-
-        unique.sort(key=sort_key)
+        # Rank by title relevance, Espana/Deportes priority, positive votes, then title
+        unique = filter_and_rank_channels(unique, query=clean_q)
 
         # Cache search results for 10 minutes
         if unique:

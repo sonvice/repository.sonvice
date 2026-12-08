@@ -4,16 +4,19 @@ AceStream — Fetch, parse and play AceStream channels.
 Supports JSON (hashes.json) and M3U (hashes_acestream.m3u) sources.
 Playback via: Plexus, Horus, AceStream app (Android), or direct acestream://.
 """
+import os
 import re
 import json as jsonlib
 import urllib.request
 from collections import OrderedDict
 
+from resources.lib import compat
+from resources.lib.acestream_catalog import enrich_channel
 from resources.lib.config import Config
 from resources.lib.cache import CacheDB
 from resources.lib.fanout import collect_bounded
 from resources.lib.logger import log
-from resources.lib.textutil import safe_url_for_log
+from resources.lib.textutil import clean_text, safe_url_for_log
 
 USER_AGENT = "plugin.video.stremio4kodi"
 
@@ -74,12 +77,50 @@ class AceStreamClient:
             log(f"AceStream curl error [{safe_url_for_log(url)}]: {type(e).__name__}", level="debug")
         return None
 
+    def _load_local_playlist_files(self):
+        """Load optional user-provided and bundled M3U/JSON playlists."""
+        candidates = []
+        try:
+            profile_dir = compat.addon_profile_dir()
+            for fname in ("ace-stream-playlist.m3u8", "ace_playlist.txt"):
+                profile_path = os.path.join(profile_dir, fname)
+                if os.path.isfile(profile_path):
+                    candidates.append(profile_path)
+        except Exception:
+            pass
+        try:
+            bundled_path = os.path.join(compat.addon_path(), "resources", "data", "ace_playlist.txt")
+            if os.path.isfile(bundled_path):
+                candidates.append(bundled_path)
+        except Exception:
+            pass
+
+        channels = []
+        for path in candidates:
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    raw = f.read().strip()
+                if not raw:
+                    continue
+                if raw.startswith("{") or raw.startswith("["):
+                    parsed = self._parse_json(raw)
+                elif raw.startswith("#EXTM3U"):
+                    parsed = self._parse_m3u(raw)
+                else:
+                    parsed = []
+                if parsed:
+                    log(f"AceStream: loaded {len(parsed)} channels from local playlist {os.path.basename(path)}", level="info")
+                    channels.extend(parsed)
+            except Exception as e:
+                log(f"AceStream local playlist error [{os.path.basename(path)}]: {e}", level="warning")
+        return channels
+
     # ══════════════════════════════════════════════════════
     #  FETCH & PARSE — JSON or M3U
     # ══════════════════════════════════════════════════════
     def fetch_channels(self, force_refresh=False):
-        """Fetch channels from configured AceStream URLs.
-        Returns list of dicts: {title, hash, group, logo, tvg_id}
+        """Fetch channels from configured AceStream URLs and bundled/local M3U8 playlists.
+        Returns list of dicts: {title, hash, hash_type, group, logo, tvg_id}
         Uses JSON endpoint as primary, M3U as fallback.
         """
         cache_key = "acestream:channels"
@@ -88,12 +129,27 @@ class AceStreamClient:
             if cached:
                 return cached
 
-        urls = Config.acestream_urls()
-        if not urls:
-            log("No AceStream URLs configured", level="warning")
-            return []
+        urls = Config.acestream_urls() or []
 
         def _fetch_one(url):
+            local_path = url[7:] if url.startswith("file://") else url
+            if os.path.isfile(local_path):
+                try:
+                    with open(local_path, "r", encoding="utf-8", errors="ignore") as f:
+                        raw = f.read().strip()
+                    if raw.startswith("{") or raw.startswith("["):
+                        parsed = self._parse_json(raw)
+                    elif raw.startswith("#EXTM3U"):
+                        parsed = self._parse_m3u(raw)
+                    else:
+                        parsed = []
+                    if parsed:
+                        log(f"AceStream: loaded {len(parsed)} channels from {os.path.basename(local_path)}", level="info")
+                    return parsed
+                except Exception as e:
+                    log(f"AceStream local file error [{os.path.basename(local_path)}]: {e}", level="warning")
+                    return []
+
             candidates = [url]
             m = re.search(r"https?://([^.]+)\.ipns\.inbrowser\.link/(.*)", url)
             if m:
@@ -130,24 +186,29 @@ class AceStreamClient:
             log(f"AceStream: could not load channels from {safe_url_for_log(url)}", level="warning")
             return []
 
-        batches = collect_bounded(
-            _fetch_one,
-            urls,
-            max_workers=min(5, len(urls)),
-            on_error=lambda u, exc: log(f"Error executing fetch for {safe_url_for_log(u)}: {exc}", level="error"),
-        )
         channels = []
-        for batch in batches:
-            channels.extend(batch)
+        if urls:
+            batches = collect_bounded(
+                _fetch_one,
+                urls,
+                max_workers=min(5, len(urls)),
+                on_error=lambda u, exc: log(f"Error executing fetch for {safe_url_for_log(u)}: {exc}", level="error"),
+            )
+            for batch in batches:
+                channels.extend(batch)
 
-        # Dedup by hash
+        channels.extend(self._load_local_playlist_files())
+
+        # Dedup by hash and enrich with country/category classification
         seen = set()
         unique = []
         for ch in channels:
-            h = ch.get("hash", "")
+            h = ch.get("hash", "").strip().lower()
             if h and h not in seen:
                 seen.add(h)
-                unique.append(ch)
+                ch["hash"] = h
+                ch.setdefault("hash_type", "id")
+                unique.append(enrich_channel(ch))
 
         # Cache for configured TTL (default 30 minutes for live content)
         if unique:
@@ -180,7 +241,7 @@ class AceStreamClient:
             return []
 
     def _parse_m3u(self, raw):
-        """Parse M3U format with acestream:// URLs."""
+        """Parse M3U/M3U8 format with acestream:// or /ace/getstream?(id|infohash)=... URLs."""
         channels = []
         lines = raw.split("\n")
         current_info = {}
@@ -212,15 +273,31 @@ class AceStreamClient:
                 # Extract title (after last comma)
                 comma_pos = line.rfind(",")
                 if comma_pos >= 0:
-                    current_info["title"] = line[comma_pos + 1:].strip()
+                    raw_title = line[comma_pos + 1:].strip()
+                    current_info["title"] = clean_text(raw_title) or raw_title
 
-            elif line.startswith("acestream://"):
-                # Extract hash
-                ace_hash = line.replace("acestream://", "").strip()
+            elif not line.startswith("#"):
+                ace_hash = ""
+                hash_type = "id"
+                if line.startswith("acestream://"):
+                    m_ace = re.search(r"([a-fA-F0-9]{40})", line)
+                    if m_ace:
+                        ace_hash = m_ace.group(1).lower()
+                elif "ace/getstream" in line or "infohash=" in line or "?id=" in line or "&id=" in line:
+                    m_ih = re.search(r"[?&]infohash=([a-fA-F0-9]{40})", line, re.I)
+                    m_id = re.search(r"[?&]id=([a-fA-F0-9]{40})", line, re.I)
+                    if m_ih:
+                        ace_hash = m_ih.group(1).lower()
+                        hash_type = "infohash"
+                    elif m_id:
+                        ace_hash = m_id.group(1).lower()
+                        hash_type = "id"
+
                 if ace_hash and current_info:
                     channels.append({
                         "title": current_info.get("title", "Canal"),
                         "hash": ace_hash,
+                        "hash_type": hash_type,
                         "group": current_info.get("group", "Otros"),
                         "logo": current_info.get("logo", ""),
                         "tvg_id": current_info.get("tvg_id", ""),
@@ -355,14 +432,15 @@ class AceStreamClient:
         return engine
 
     @staticmethod
-    def build_play_url(ace_hash, title="", engine=None):
-        """Build a playable URL for the given AceStream hash.
+    def build_play_url(ace_hash, title="", engine=None, hash_type="id"):
+        """Build a playable URL for the given AceStream hash (content_id or infohash).
         Uses the configured or resolved engine (AceWeb, Horus, AceStream app, Plexus, Elementum).
         """
         engine = (engine or Config.acestream_engine() or "Auto").strip()
         if engine == "Auto":
             engine = AceStreamClient.resolve_effective_engine("Auto")
-        log(f"AceStream play: engine={engine}, hash={ace_hash[:20]}..., title={title}", level="info")
+        param_name = "infohash" if str(hash_type).lower() == "infohash" else "id"
+        log(f"AceStream play: engine={engine}, {param_name}={ace_hash[:20]}..., title={title}", level="info")
 
         from urllib.parse import quote
 
@@ -372,9 +450,9 @@ class AceStreamClient:
                     f"?mode=1&name={quote(title, safe='')}&url={ace_hash}")
 
         elif engine == "Horus":
-            # Horus acestream addon expects Content ID via id= (not torrent infohash=)
+            # Horus supports id= (Content ID) and infohash= (BitTorrent infohash)
             return (f"plugin://script.module.horus/"
-                    f"?action=play&id={ace_hash}&title={quote(title, safe='')}")
+                    f"?action=play&{param_name}={ace_hash}&title={quote(title, safe='')}")
 
         elif engine == "AceStream":
             # AceStream Engine direct (requires acestream:// handler)
@@ -385,7 +463,7 @@ class AceStreamClient:
             host = Config.acestream_engine_host()
             port = Config.acestream_engine_port()
             return (f"http://{host}:{port}/ace/getstream"
-                    f"?id={ace_hash}")
+                    f"?{param_name}={ace_hash}")
 
         elif engine == "Elementum":
             # Some people run acestream through Elementum
