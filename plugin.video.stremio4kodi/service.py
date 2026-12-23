@@ -38,6 +38,8 @@ class PlaybackMonitor(xbmc.Player):
         self._auto_next_in_progress = False
         self._last_reopen_time = 0.0
         self._trailer_active = False
+        self._intro_segments = {}
+        self._skipped_segments = set()
 
     def onPlayBackStarted(self):
         """Called when playback starts."""
@@ -64,9 +66,12 @@ class PlaybackMonitor(xbmc.Player):
         self._last_reopen_time = 0.0
         self._last_pos = 0.0
         self._last_dur = 0.0
+        self._intro_segments = {}
+        self._skipped_segments = set()
         log("Playback started", level="info")
         self._scrobble("start", 0.0)
         self._apply_player_metadata()
+        self._load_intro_segments_async()
 
         # Enforce user resume choice (handles Kodi internal bookmark conflicts)
         chosen_pos = self.cache.get("_chosen_resume_pos")
@@ -347,6 +352,9 @@ class PlaybackMonitor(xbmc.Player):
             if time.time() - self._last_scrobble_time > 60:
                 self._scrobble("start")
 
+            # Check for IntroDB skip intro / recap
+            self._check_skip_segments()
+
             # Check for auto-next trigger
             if Config.auto_next_episode():
                 self._check_auto_next()
@@ -439,6 +447,91 @@ class PlaybackMonitor(xbmc.Player):
                 self.cache.remove_resume(context.get("content_id", ""))
         except Exception:
             pass
+
+    def _load_intro_segments_async(self):
+        """Fetch TheIntroDB intro/recap timestamps in background for TV episodes."""
+        try:
+            if Config.skip_intro_mode() == "Desactivado":
+                return
+            context = self.cache.get("_playback_context")
+            if not context or context.get("media_type") != "series":
+                return
+            imdb_id = context.get("imdb_id") or context.get("content_id") or ""
+            tmdb_id = context.get("tmdb_id") or ""
+            season = int(context.get("season") or 0)
+            episode = int(context.get("episode") or 0)
+            if season <= 0 or episode <= 0 or (not imdb_id and not tmdb_id):
+                return
+
+            import threading
+
+            def _fetch():
+                try:
+                    from resources.lib.introdb import fetch_episode_segments
+                    segs = fetch_episode_segments(
+                        imdb_id=imdb_id,
+                        tmdb_id=tmdb_id,
+                        season=season,
+                        episode=episode,
+                        cache=self.cache,
+                    )
+                    if segs and self._playing:
+                        self._intro_segments = segs
+                except Exception as exc:
+                    log(f"IntroDB background fetch notice: {exc}", level="debug")
+
+            threading.Thread(target=_fetch, name="s4k-introdb", daemon=True).start()
+        except Exception as exc:
+            log(f"IntroDB init notice: {exc}", level="debug")
+
+    def _check_skip_segments(self):
+        """Skip or prompt to skip intro/recap segments when playback enters their window."""
+        if not self._intro_segments:
+            return
+        mode = Config.skip_intro_mode()
+        if mode == "Desactivado":
+            return
+        try:
+            if not self.isPlaying():
+                return
+            pos = self.getTime()
+            from resources.lib.introdb import find_active_segment
+            hit = find_active_segment(
+                self._intro_segments,
+                pos,
+                skipped_types=self._skipped_segments,
+                allow_recap=Config.skip_recap_enabled(),
+            )
+            if not hit:
+                return
+            seg_type, _start_sec, end_sec = hit
+            self._skipped_segments.add(seg_type)
+            label = "Resumen" if seg_type == "recap" else "Intro"
+
+            if mode == "Auto":
+                self.seekTime(end_sec)
+                log(f"Auto-skipped {seg_type} to {end_sec:.1f}s", level="info")
+                try:
+                    xbmcgui.Dialog().notification(
+                        "TheIntroDB",
+                        f"{label} omitida",
+                        xbmcgui.NOTIFICATION_INFO,
+                        2500,
+                    )
+                except Exception:
+                    pass
+            elif mode == "Preguntar":
+                mins = int(end_sec // 60)
+                secs = int(end_sec % 60)
+                confirmed = xbmcgui.Dialog().yesno(
+                    f"Saltar {label.lower()}",
+                    f"Omitir {label.lower()} y avanzar a {mins}:{secs:02d}?",
+                )
+                if confirmed and self.isPlaying():
+                    self.seekTime(end_sec)
+                    log(f"User-skipped {seg_type} to {end_sec:.1f}s", level="info")
+        except Exception as exc:
+            log(f"IntroDB skip check notice: {exc}", level="debug")
 
     def _check_auto_next(self):
         """Check if we should trigger auto-next episode."""

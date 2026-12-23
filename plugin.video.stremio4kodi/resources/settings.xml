@@ -101,8 +101,11 @@
         <setting id="subs_dual_enabled" type="bool" label="Subtítulo Dual bilingüe (Nativo gris arriba + Aprendizaje blanco abajo)" default="false" enable="eq(-3,true)"/>
         <setting id="subs_learning_lang" type="labelenum" label="Idioma que aprendes / practicas (Línea inferior en Dual)" values="none|en|es|fr|pt|de|it|hi|zh" default="en" enable="eq(-1,true)"/>
         <setting id="subs_addon_url" type="text" label="URL de OpenSubtitles" default="https://opensubtitles-v3.strem.io"/>
+        <setting id="subs_fallback_url" type="text" label="Addon(s) de subtítulos de respaldo (SubHero / SubDL / Wyzie, separados por ;;)" default="https://subhero.onrender.com"/>
         <setting id="subs_auto_search_v2" type="bool" label="Auto-abrir buscador de subtítulos al reproducir" default="false"/>
         <setting id="resume_enabled" type="bool" label="Habilitar reanudar reproducción (Continue Watching)" default="true"/>
+        <setting id="skip_intro_mode" type="labelenum" label="Saltar Intro en series (TheIntroDB)" values="Auto|Preguntar|Desactivado" default="Auto"/>
+        <setting id="skip_recap_enabled" type="bool" label="Saltar también resúmenes (Recap)" default="true" enable="!eq(-1,Desactivado)"/>
         <setting id="auto_next_episode" type="bool" label="Auto-reproducir siguiente episodio" default="false"/>
         <setting id="auto_next_percent" type="slider" label="Porcentaje para siguiente episodio" default="90" range="70,5,98" option="int"/>
         <setting id="reopen_streams_on_cancel" type="bool" label="Permanecer en lista de streams al parar/cancelar" default="true"/>

@@ -12,6 +12,8 @@ Thumbs.db
 COREELEC_SETUP.local.md
 .agents/
 .claude/
+.nsh/
+ace-stream-playlist.m3u8
 skills-lock.json
 
 

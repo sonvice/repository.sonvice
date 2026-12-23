@@ -21,6 +21,10 @@ SUBTITLE_PROVIDERS = [
     "https://v3-cinemeta.strem.io",
 ]
 
+SUBTITLE_FALLBACK_PROVIDERS = [
+    "https://subhero.onrender.com",
+]
+
 LANG_META = {
     "spa": {"name": "Español (Castellano)", "flag": "[ES]", "tag": "ES"},
     "es": {"name": "Español (Castellano)", "flag": "[ES]", "tag": "ES"},
@@ -114,6 +118,49 @@ def _release_match_score(sub_item, preferred_release):
     return len(pref_tokens & sub_tokens)
 
 
+def _normalize_provider_url(raw_url):
+    """Normalize a Stremio subtitle addon URL (strips trailing /manifest.json and slashes)."""
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return ""
+    if url.lower().endswith("/manifest.json"):
+        url = url[:-len("/manifest.json")]
+    return url.rstrip("/")
+
+
+def _collect_subtitle_providers():
+    """Return deduplicated ordered list of Stremio subtitle providers (primary + fallbacks)."""
+    ordered = []
+
+    def _add(raw):
+        for part in str(raw or "").split(";;"):
+            norm = _normalize_provider_url(part)
+            if norm and norm not in ordered:
+                ordered.append(norm)
+
+    try:
+        from resources.lib import compat
+        _add(compat.setting_str("subs_addon_url", ""))
+    except Exception:
+        pass
+
+    for url in SUBTITLE_PROVIDERS:
+        _add(url)
+
+    try:
+        from resources.lib import compat
+        _add(compat.setting_str("subs_fallback_url", ""))
+    except Exception:
+        pass
+
+    for url in SUBTITLE_FALLBACK_PROVIDERS:
+        _add(url)
+
+    return ordered
+
+
 def fetch_subtitles_rich(
     imdb_id,
     media_type="movie",
@@ -123,7 +170,7 @@ def fetch_subtitles_rich(
     preferred_release="",
     priority_langs=None,
 ):
-    """Search OpenSubtitles and return rich subtitle dicts sorted by language priority and release sync."""
+    """Search OpenSubtitles + fallback Stremio subtitle addons and return rich sorted subtitle dicts."""
     if not imdb_id:
         return []
 
@@ -134,14 +181,18 @@ def fetch_subtitles_rich(
     elif ":" in imdb_id:
         target_id = imdb_id
 
-    providers = list(SUBTITLE_PROVIDERS)
-    try:
-        from resources.lib import compat
-        custom_url = compat.setting_str("subs_addon_url", "").strip().rstrip("/")
-        if custom_url and custom_url not in providers:
-            providers.insert(0, custom_url)
-    except Exception:
-        pass
+    if priority_langs is None:
+        try:
+            prio = list(Config.priority_languages() or ["es"])
+        except Exception:
+            prio = ["es", "en"]
+    else:
+        prio = [normalize_sub_iso(c) for c in priority_langs if c]
+    if "en" not in prio:
+        prio.append("en")
+    primary_iso = next((c for c in prio if c and c != "vo"), "es")
+
+    providers = _collect_subtitle_providers()
 
     results = []
     seen_urls = set()
@@ -152,7 +203,7 @@ def fetch_subtitles_rich(
             req = urllib.request.Request(
                 endpoint,
                 headers={
-                    "User-Agent": "Stremio4Kodi/4.3",
+                    "User-Agent": "Stremio4Kodi/4.6",
                     "Accept": "application/json",
                 },
             )
@@ -160,6 +211,7 @@ def fetch_subtitles_rich(
                 data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
             subs = data.get("subtitles", [])
 
+            added_here = 0
             for s in subs:
                 url = s.get("url", "")
                 if not url or url in seen_urls:
@@ -193,22 +245,18 @@ def fetch_subtitles_rich(
                     "fps": fps,
                     "url": url,
                 })
+                added_here += 1
 
-            if results:
-                log(f"Fetched {len(results)} subtitles from {base_url}", level="info")
-                break
+            if added_here:
+                log(f"Fetched {added_here} subtitles from {base_url}", level="info")
+                has_primary = any(
+                    (r.get("iso1") or normalize_sub_iso(r.get("lang"))) == primary_iso
+                    for r in results
+                )
+                if has_primary:
+                    break
         except Exception as e:
-            log(f"OpenSubtitles fetch error from {base_url}: {e}", level="debug")
-
-    if priority_langs is None:
-        try:
-            prio = list(Config.priority_languages() or ["es"])
-        except Exception:
-            prio = ["es", "en"]
-    else:
-        prio = [normalize_sub_iso(c) for c in priority_langs if c]
-    if "en" not in prio:
-        prio.append("en")
+            log(f"Subtitle provider fetch error from {base_url}: {e}", level="debug")
 
     def _sort_key(item):
         iso = item.get("iso1") or normalize_sub_iso(item.get("lang"))
@@ -230,8 +278,46 @@ def fetch_subtitles(imdb_id, media_type="movie", season=None, episode=None, time
 fetch_spanish_subtitles = fetch_subtitles
 
 
+_VTT_TIME_RE = re.compile(
+    r"(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})[^\n]*"
+)
+
+
+def vtt_to_srt(vtt_text):
+    """Convert WebVTT (.vtt) text to standard SubRip (.srt) text."""
+    if not vtt_text:
+        return ""
+    text = str(vtt_text).lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = re.split(r"\n{2,}", text.strip())
+    cues = []
+    for block in blocks:
+        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        first_up = lines[0].upper()
+        if first_up.startswith("WEBVTT") or first_up.startswith("NOTE") or first_up.startswith("STYLE"):
+            continue
+        ts_idx = None
+        match = None
+        for idx, line in enumerate(lines[:2]):
+            m = _VTT_TIME_RE.match(line)
+            if m:
+                ts_idx = idx
+                match = m
+                break
+        if match is None:
+            continue
+        sh, sm, ss, sms, eh, em, es, ems = match.groups()
+        start_ts = f"{int(sh or 0):02d}:{sm}:{ss},{sms}"
+        end_ts = f"{int(eh or 0):02d}:{em}:{es},{ems}"
+        body = "\n".join(lines[ts_idx + 1:]).strip()
+        if body:
+            cues.append(f"{len(cues) + 1}\n{start_ts} --> {end_ts}\n{body}")
+    return ("\n\n".join(cues) + "\n") if cues else ""
+
+
 def download_subtitle_file(url, filename=None):
-    """Download a subtitle file and save it under Kodi temp/subtitles/."""
+    """Download a subtitle file (auto-converting WebVTT to SRT) and save it under Kodi temp/subtitles/."""
     temp_dir = _sub_temp_dir()
 
     if not filename:
@@ -253,6 +339,12 @@ def download_subtitle_file(url, filename=None):
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
             content = resp.read(2 * 1024 * 1024)
+
+        head = content[:64].lstrip(b"\xef\xbb\xbf \t\r\n")
+        if head.startswith(b"WEBVTT"):
+            converted = vtt_to_srt(content.decode("utf-8", errors="replace"))
+            if converted:
+                content = converted.encode("utf-8")
 
         with open(local_path, "wb") as f:
             f.write(content)

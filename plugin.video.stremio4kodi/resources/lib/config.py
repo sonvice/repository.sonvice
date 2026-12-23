@@ -332,7 +332,20 @@ class Config(metaclass=_LazyPathMeta):
     def subs_language():
         return compat.setting_str("subs_language", "es").strip().lower() or "es"
 
+    @staticmethod
+    def subs_fallback_url():
+        return compat.setting_str("subs_fallback_url", "https://subhero.onrender.com").strip()
+
     # ── Playback ───────────────────────────────────────────
+    @staticmethod
+    def skip_intro_mode():
+        val = compat.setting_str("skip_intro_mode", "Auto").strip()
+        return val if val in ("Auto", "Preguntar", "Desactivado") else "Auto"
+
+    @staticmethod
+    def skip_recap_enabled():
+        return compat.setting_bool("skip_recap_enabled", True)
+
     @staticmethod
     def auto_next_episode():
         return compat.setting_bool("auto_next_episode", False)
