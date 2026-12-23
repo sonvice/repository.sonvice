@@ -231,6 +231,75 @@ class TestIntroDBAndMultiSubtitles(unittest.TestCase):
             self.assertNotIn("WEBVTT", saved)
             self.assertIn("00:00:01,500 --> 00:00:04,250", saved)
 
+    def test_dual_srt_auto_aligns_constant_offset_and_fps_drift(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.subtitles"),
+        ) as ctx:
+            submod = ctx.subtitles
+
+            # Build 20-minute English V.O. track (23.976fps)
+            en_blocks = []
+            es_offset_blocks = []
+            es_pal_blocks = []
+            pal_scale = 25.0 / 23.976  # PAL sub runs faster (timestamps are smaller by 23.976/25)
+            for i in range(1, 25):
+                t_start = i * 45000  # every 45s up to 18 min
+                t_end = t_start + 2500
+                en_blocks.append(
+                    f"{i}\n{submod.format_srt_timestamp(t_start)} --> {submod.format_srt_timestamp(t_end)}\nEnglish line {i}"
+                )
+                # Case A: Spanish shifted +12.5 seconds late
+                es_offset_blocks.append(
+                    f"{i}\n{submod.format_srt_timestamp(t_start + 12500)} --> {submod.format_srt_timestamp(t_end + 12500)}\nLinea ES {i}"
+                )
+                # Case B: Spanish from PAL 25fps rip + 4s intro cut
+                pal_s = int((t_start - 4000) * pal_scale)
+                pal_e = int((t_end - 4000) * pal_scale)
+                es_pal_blocks.append(
+                    f"{i}\n{submod.format_srt_timestamp(pal_s)} --> {submod.format_srt_timestamp(pal_e)}\nLinea PAL {i}"
+                )
+
+            en_srt = "\n\n".join(en_blocks) + "\n"
+            es_offset_srt = "\n\n".join(es_offset_blocks) + "\n"
+            es_pal_srt = "\n\n".join(es_pal_blocks) + "\n"
+
+            merged_off = submod.merge_dual_srt(es_offset_srt, en_srt)
+            self.assertIn('<font color="#B0BEC5">Linea ES 1</font>\nEnglish line 1', merged_off)
+            self.assertIn('<font color="#B0BEC5">Linea ES 20</font>\nEnglish line 20', merged_off)
+
+            merged_pal = submod.merge_dual_srt(es_pal_srt, en_srt)
+            self.assertIn('<font color="#B0BEC5">Linea PAL 1</font>\nEnglish line 1', merged_pal)
+            self.assertIn('<font color="#B0BEC5">Linea PAL 24</font>\nEnglish line 24', merged_pal)
+
+    def test_pick_best_aligned_candidate_chooses_synced_spanish_over_mismatched_first(self):
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.subtitles"),
+        ) as ctx:
+            submod = ctx.subtitles
+            tmp_dir = ctx.env.profile_dir
+
+            en_lines = []
+            es_bad_lines = []
+            es_good_lines = []
+            for i in range(1, 15):
+                t = i * 30000
+                en_lines.append(f"{i}\n{submod.format_srt_timestamp(t)} --> {submod.format_srt_timestamp(t + 2000)}\nEN {i}")
+                # Bad candidate has completely unrelated irregular timestamps
+                bad_t = i * 17300 + (i % 3) * 9000
+                es_bad_lines.append(f"{i}\n{submod.format_srt_timestamp(bad_t)} --> {submod.format_srt_timestamp(bad_t + 1800)}\nBAD {i}")
+                # Good candidate aligns with EN
+                es_good_lines.append(f"{i}\n{submod.format_srt_timestamp(t + 50)} --> {submod.format_srt_timestamp(t + 2050)}\nGOOD {i}")
+
+            en_path = os.path.join(tmp_dir, "en.srt")
+            bad_path = os.path.join(tmp_dir, "es_bad.srt")
+            good_path = os.path.join(tmp_dir, "es_good.srt")
+            for p, lines in ((en_path, en_lines), (bad_path, es_bad_lines), (good_path, es_good_lines)):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("\n\n".join(lines) + "\n")
+
+            winner = submod._pick_best_aligned_candidate([bad_path, good_path], en_path)
+            self.assertEqual(winner, good_path)
+
 
 if __name__ == "__main__":
     unittest.main()

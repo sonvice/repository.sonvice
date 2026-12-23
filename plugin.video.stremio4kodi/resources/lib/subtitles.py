@@ -400,7 +400,142 @@ def parse_srt_cues(srt_text):
     return cues
 
 
-def merge_dual_srt(primary_srt_text, learning_srt_text, tolerance_ms=120):
+_FPS_ALIGNMENT_SCALES = (
+    1.0,
+    23.976 / 25.0,   # PAL 25fps -> NTSC 23.976fps
+    25.0 / 23.976,   # NTSC 23.976fps -> PAL 25fps
+    23.976 / 24.0,   # 24fps -> 23.976fps
+    24.0 / 23.976,   # 23.976fps -> 24fps
+)
+
+
+def _score_alignment(primary_cues, ref_cues, scale=1.0, offset_ms=0.0, tolerance_ms=350):
+    """Fast O(N+M) sweep measuring what fraction of ref_cues align with transformed primary_cues."""
+    if not primary_cues or not ref_cues:
+        return 0.0, 0
+    matched = 0
+    p_idx = 0
+    num_p = len(primary_cues)
+    for r_start, r_end, _ in ref_cues:
+        while p_idx < num_p and (primary_cues[p_idx][1] * scale + offset_ms) < (r_start - tolerance_ms):
+            p_idx += 1
+        scan = p_idx
+        found = False
+        while scan < num_p:
+            p_start = primary_cues[scan][0] * scale + offset_ms
+            p_end = primary_cues[scan][1] * scale + offset_ms
+            if p_start > r_end + tolerance_ms:
+                break
+            overlap = min(r_end, p_end) - max(r_start, p_start)
+            if overlap > 0 or abs(p_start - r_start) <= tolerance_ms:
+                found = True
+                break
+            scan += 1
+        if found:
+            matched += 1
+    return matched / float(len(ref_cues)), matched
+
+
+def _sample_evenly(items, limit=120):
+    if len(items) <= limit:
+        return items
+    step = len(items) / float(limit)
+    return [items[int(i * step)] for i in range(limit)]
+
+
+def estimate_cue_alignment(primary_cues, ref_cues, max_offset_ms=120000):
+    """
+    Estimate best (scale, offset_ms, best_ratio, raw_ratio) to align primary_cues to ref_cues.
+    Handles constant intro/recap offsets and PAL/NTSC FPS drift (25 <-> 23.976).
+    """
+    if len(primary_cues) < 5 or len(ref_cues) < 5:
+        raw_ratio, _ = _score_alignment(primary_cues, ref_cues, 1.0, 0.0)
+        return 1.0, 0.0, raw_ratio, raw_ratio
+
+    raw_ratio, _ = _score_alignment(primary_cues, ref_cues, 1.0, 0.0)
+    if raw_ratio >= 0.72:
+        return 1.0, 0.0, raw_ratio, raw_ratio
+
+    p_sample = _sample_evenly(primary_cues, 120)
+    r_sample = _sample_evenly(ref_cues, 120)
+
+    best_scale = 1.0
+    best_offset = 0.0
+    best_ratio = raw_ratio
+    bucket_ms = 500
+
+    for scale in _FPS_ALIGNMENT_SCALES:
+        hist = {}
+        for r_start, _, _ in r_sample:
+            for p_start, _, _ in p_sample:
+                dt = r_start - (p_start * scale)
+                if -max_offset_ms <= dt <= max_offset_ms:
+                    b = int(round(dt / bucket_ms))
+                    hist[b] = hist.get(b, 0) + 1
+        if not hist:
+            continue
+
+        top_buckets = sorted(hist.items(), key=lambda kv: kv[1], reverse=True)[:3]
+        candidate_offsets = [b * bucket_ms for b, _ in top_buckets]
+        if scale == 1.0 and 0 not in candidate_offsets:
+            candidate_offsets.append(0)
+
+        for approx_off in candidate_offsets:
+            # Refine offset using median of pairwise diffs near the histogram peak
+            near = []
+            for r_start, _, _ in r_sample:
+                for p_start, _, _ in p_sample:
+                    dt = r_start - (p_start * scale)
+                    if abs(dt - approx_off) <= 750:
+                        near.append(dt)
+            if near:
+                near.sort()
+                refined_off = near[len(near) // 2]
+            else:
+                refined_off = float(approx_off)
+
+            ratio, _ = _score_alignment(primary_cues, ref_cues, scale, refined_off)
+            if ratio > best_ratio + 0.005:
+                best_ratio = ratio
+                best_scale = scale
+                best_offset = refined_off
+
+    # Fine-tune best offset in +/- 200ms steps
+    if best_ratio > raw_ratio:
+        base_off = best_offset
+        for delta in (-400, -200, 200, 400):
+            cand_off = base_off + delta
+            ratio, _ = _score_alignment(primary_cues, ref_cues, best_scale, cand_off)
+            if ratio > best_ratio + 0.002:
+                best_ratio = ratio
+                best_offset = cand_off
+
+    if best_ratio >= raw_ratio + 0.12 and best_ratio >= 0.25:
+        return best_scale, best_offset, best_ratio, raw_ratio
+    return 1.0, 0.0, raw_ratio, raw_ratio
+
+
+def align_cues_to_reference(primary_cues, ref_cues):
+    """Return time-aligned copy of primary_cues (or original if already synced / no clear gain)."""
+    scale, offset_ms, best_ratio, raw_ratio = estimate_cue_alignment(primary_cues, ref_cues)
+    if scale == 1.0 and offset_ms == 0.0:
+        return primary_cues, (1.0, 0.0, raw_ratio, raw_ratio)
+
+    aligned = []
+    for p_start, p_end, p_text in primary_cues:
+        new_start = max(0, int(round(p_start * scale + offset_ms)))
+        new_end = max(new_start + 200, int(round(p_end * scale + offset_ms)))
+        aligned.append((new_start, new_end, p_text))
+    aligned.sort(key=lambda c: c[0])
+    log(
+        f"Dual subtitle auto-aligned: scale={scale:.5f}, offset={offset_ms:+.0f}ms "
+        f"(match {raw_ratio * 100:.0f}% -> {best_ratio * 100:.0f}%)",
+        level="info",
+    )
+    return aligned, (scale, offset_ms, best_ratio, raw_ratio)
+
+
+def merge_dual_srt(primary_srt_text, learning_srt_text, tolerance_ms=120, auto_align=True):
     """Merge native (top grey) and learning (bottom bright) SRT tracks cleanly cue-by-cue."""
     primary_cues = parse_srt_cues(primary_srt_text)
     learning_cues = parse_srt_cues(learning_srt_text)
@@ -411,29 +546,45 @@ def merge_dual_srt(primary_srt_text, learning_srt_text, tolerance_ms=120):
     if not primary_cues:
         return learning_srt_text or ""
 
+    effective_tol = tolerance_ms
+    if auto_align:
+        primary_cues, (scale, offset_ms, _best_r, _raw_r) = align_cues_to_reference(primary_cues, learning_cues)
+        if scale != 1.0 or offset_ms != 0.0:
+            effective_tol = max(tolerance_ms, 280)
+
+    # Assign each primary cue to its single best-overlapping learning cue (prevents cross-scene bleed)
+    learning_matches = {i: [] for i in range(len(learning_cues))}
     used_primary = set()
-    merged = []
+    l_idx = 0
+    num_l = len(learning_cues)
 
-    p_idx = 0
-    num_p = len(primary_cues)
-    for l_start, l_end, l_text in learning_cues:
-        while p_idx < num_p and primary_cues[p_idx][1] < l_start - tolerance_ms:
-            p_idx += 1
+    for p_i, (p_start, p_end, p_text) in enumerate(primary_cues):
+        while l_idx < num_l and learning_cues[l_idx][1] < p_start - effective_tol:
+            l_idx += 1
 
-        matched = []
-        scan = p_idx
-        while scan < num_p and primary_cues[scan][0] <= l_end + tolerance_ms:
-            p_start, p_end, p_text = primary_cues[scan]
+        best_l = None
+        best_score = -1
+        scan = l_idx
+        while scan < num_l and learning_cues[scan][0] <= p_end + effective_tol:
+            l_start, l_end, _ = learning_cues[scan]
             overlap = min(l_end, p_end) - max(l_start, p_start)
-            # Accept real overlap or tight boundary match (<= tolerance_ms), cap to 2 lines to avoid clutter
-            if overlap > 0 or (abs(p_start - l_start) <= tolerance_ms):
-                matched.append((scan, p_text))
+            start_diff = abs(p_start - l_start)
+            if overlap > 0 or start_diff <= effective_tol:
+                score = overlap if overlap > 0 else (effective_tol - start_diff)
+                if score > best_score:
+                    best_score = score
+                    best_l = scan
             scan += 1
 
-        if matched:
-            for m_idx, _ in matched:
-                used_primary.add(m_idx)
-            p_joined = " ".join(t.replace("\n", " ") for _, t in matched[:2]).strip()
+        if best_l is not None:
+            learning_matches[best_l].append(p_text)
+            used_primary.add(p_i)
+
+    merged = []
+    for l_i, (l_start, l_end, l_text) in enumerate(learning_cues):
+        matched_texts = learning_matches[l_i]
+        if matched_texts:
+            p_joined = " ".join(t.replace("\n", " ") for t in matched_texts[:2]).strip()
             combined = f'<font color="#B0BEC5">{p_joined}</font>\n{l_text}'
         else:
             combined = l_text
@@ -499,6 +650,32 @@ def apply_subtitle_to_player(local_path):
         return False
 
 
+def _pick_best_aligned_candidate(candidate_paths, reference_path):
+    """Choose the native subtitle file that best aligns temporally with the reference track."""
+    if not candidate_paths:
+        return None
+    if len(candidate_paths) == 1 or not reference_path or not os.path.exists(reference_path):
+        return candidate_paths[0]
+
+    ref_cues = parse_srt_cues(_read_srt_text(reference_path))
+    if len(ref_cues) < 5:
+        return candidate_paths[0]
+
+    best_path = candidate_paths[0]
+    best_score = -1.0
+    for path in candidate_paths:
+        cues = parse_srt_cues(_read_srt_text(path))
+        if not cues:
+            continue
+        _scale, _off, aligned_ratio, raw_ratio = estimate_cue_alignment(cues, ref_cues)
+        # Prefer naturally synced tracks (raw_ratio bonus), then highest aligned match ratio
+        score = aligned_ratio + (0.20 * raw_ratio)
+        if score > best_score:
+            best_score = score
+            best_path = path
+    return best_path
+
+
 def prepare_subtitles_for_playback(
     imdb_id,
     media_type="movie",
@@ -545,42 +722,51 @@ def prepare_subtitles_for_playback(
     selected = []
     for iso in target_langs:
         matches = [s for s in rich_subs if (s.get("iso1") or normalize_sub_iso(s.get("lang"))) == iso]
-        selected.extend(matches[:max_per_lang])
+        # In Dual mode, fetch up to 3 native-language candidates so we can pick the one best synced to V.O.
+        take = max(max_per_lang, 3) if (dual_on and learn_iso and learn_iso != native_iso and iso == native_iso) else max_per_lang
+        selected.extend(matches[:take])
 
     if not selected:
         return []
 
-    def _worker(s):
+    def _worker(idx_and_sub):
+        idx, s = idx_and_sub
         fn = s.get("filename", "")
         clean_fn = re.sub(r"\.srt$", "", fn, flags=re.I)
         clean_fn = re.sub(r"[^\w\.\-\s]", "", clean_fn).strip()[:45]
         lang = s.get("iso1") or s.get("lang") or "sub"
         lang_name = s.get("lang_name", "Subtitulo")
-        target_name = f"{lang_name} - {clean_fn}.{lang}.srt"
+        suffix = f"_{idx}" if idx > 0 else ""
+        target_name = f"{lang_name} - {clean_fn}{suffix}.{lang}.srt"
         path = download_subtitle_file(s.get("url"), target_name)
         return (lang, path)
 
     downloaded_paths = []
-    by_iso = {}
+    by_iso_list = {}
     try:
         results = collect_bounded(
             _worker,
-            selected,
+            list(enumerate(selected)),
             max_workers=min(4, len(selected)),
             on_error=lambda _s, exc: log(f"Subtitle worker error: {exc}", level="debug"),
         )
         for iso, p in results:
             if p and os.path.exists(p):
-                downloaded_paths.append(p)
-                if iso not in by_iso:
-                    by_iso[iso] = p
+                by_iso_list.setdefault(iso, []).append(p)
+                if len(by_iso_list[iso]) <= max_per_lang:
+                    downloaded_paths.append(p)
     except Exception as e:
         log(f"Error in prepare_subtitles_for_playback: {e}", level="debug")
 
     if dual_on and learn_iso and learn_iso != native_iso:
-        if native_iso in by_iso and learn_iso in by_iso:
+        native_candidates = by_iso_list.get(native_iso) or []
+        learn_candidates = by_iso_list.get(learn_iso) or []
+        if native_candidates and learn_candidates:
+            best_native = _pick_best_aligned_candidate(native_candidates, learn_candidates[0])
+            if best_native and best_native not in downloaded_paths:
+                downloaded_paths.insert(0, best_native)
             dual_name = f"Dual [Gris {native_iso.upper()} - Abajo {learn_iso.upper()}] - {imdb_id.split(':')[0]}.srt"
-            dual_path = build_dual_subtitle_file(by_iso[native_iso], by_iso[learn_iso], output_name=dual_name)
+            dual_path = build_dual_subtitle_file(best_native, learn_candidates[0], output_name=dual_name)
             if dual_path:
                 downloaded_paths.insert(0, dual_path)
 

@@ -177,6 +177,41 @@ class TestPhase3UX(unittest.TestCase):
             finally:
                 srv.stop()
 
+            # submitted_text and is_saved MUST persist after server.stop() (used by prompt_text_via_qr)
+            self.assertTrue(srv.is_saved)
+            self.assertEqual(srv.submitted_text, "https://torrentio.strem.fun/manifest.json")
+
+    def test_prompt_text_via_qr_returns_submitted_query_after_stop(self):
+        from unittest.mock import patch
+
+        with install_kodi_stubs(
+            reload=("resources.lib.compat", "resources.lib.websetup.lan_input", "resources.lib.websetup.dialog"),
+        ) as ctx:
+            li_mod = ctx.lan_input
+            orig_start = li_mod.LanInputServer.start
+
+            def start_and_post(srv_self):
+                url = orig_start(srv_self)
+
+                def _client():
+                    time.sleep(0.05)
+                    req = Request(
+                        f"http://127.0.0.1:{srv_self.port}/submit?k={srv_self.session_token}",
+                        data=json.dumps({"text": "Interstellar"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlopen(req, timeout=3) as resp:
+                        resp.read()
+
+                threading.Thread(target=_client, daemon=True).start()
+                return url
+
+            with patch.object(li_mod, "lan_ip", return_value="192.168.1.50"), \
+                 patch.object(li_mod.LanInputServer, "start", start_and_post):
+                got = li_mod.prompt_text_via_qr("Buscar QR", timeout=10)
+            self.assertEqual(got, "Interstellar")
+
     def test_search_with_existing_history_selects_recent_query(self):
         with install_kodi_stubs(
             reload=("resources.lib.compat", "resources.lib.config", "resources.lib.cache", "resources.lib.ui", "resources.lib.router"),

@@ -125,6 +125,10 @@ class _LanInputHandler(BaseHTTPRequestHandler):
 
         self.server.submitted_text = text
         self.server.is_saved = True
+        owner = getattr(self.server, "owner", None)
+        if owner is not None:
+            owner._submitted_text = text
+            owner._is_saved = True
         self.server.done_event.set()
 
         resp = json.dumps({"ok": True}).encode("utf-8")
@@ -148,21 +152,26 @@ class LanInputServer:
         self._thread = None
         self.port = 0
         self.host = lan_ip()
+        self._submitted_text = None
+        self._is_saved = False
 
     @property
     def is_saved(self):
-        return bool(self.httpd and self.httpd.is_saved)
+        return bool(self._is_saved or (self.httpd and self.httpd.is_saved))
 
     @property
     def submitted_text(self):
+        if self._submitted_text is not None:
+            return self._submitted_text
         return self.httpd.submitted_text if self.httpd else None
 
     @property
     def client_connected(self):
-        return bool(self.httpd and self.httpd.auth_failures == 0 and self.httpd.is_saved)
+        return bool(self.is_saved or (self.httpd and self.httpd.auth_failures == 0 and self.httpd.is_saved))
 
     def start(self):
         self.httpd = ThreadingHTTPServer(("0.0.0.0", 0), _LanInputHandler)
+        self.httpd.owner = self
         self.httpd.session_token = self.session_token
         self.httpd.title = self.title
         self.httpd.prompt_label = self.prompt_label
@@ -188,6 +197,10 @@ class LanInputServer:
     def stop(self):
         httpd = self.httpd
         if httpd is not None:
+            if httpd.submitted_text is not None:
+                self._submitted_text = httpd.submitted_text
+            if httpd.is_saved:
+                self._is_saved = True
             self.httpd = None
             try:
                 httpd.shutdown()
@@ -266,16 +279,19 @@ def prompt_text_via_qr(title, prompt_label="", placeholder="", initial="", timeo
             finally:
                 prog.close()
     finally:
-        server.stop()
+        result_text = server.submitted_text
         if dlg is not None:
             try:
                 dlg.close()
             except Exception:
                 pass
+        server.stop()
         if qr_path and os.path.exists(qr_path):
             try:
                 os.remove(qr_path)
             except Exception:
                 pass
 
-    return server.submitted_text
+    if result_text:
+        compat.wait_for_abort(0.15)
+    return result_text
