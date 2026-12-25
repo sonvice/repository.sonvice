@@ -504,29 +504,25 @@ class TestPhase3UX(unittest.TestCase):
             settings={
                 "subs_enabled": "true",
                 "subs_auto_download": "true",
-                "subs_dual_enabled": "true",
-                "subs_learning_lang": "fr",
+                "subs_language": "es",
                 "priority_lang_1": "es",
                 "tmdb_enabled": "false",
                 "resume_enabled": "false",
             },
         ) as ctx:
-            es_srt = "1\n00:00:01,000 --> 00:00:03,000\nHola mundo\n\n2\n00:00:05,000 --> 00:00:07,000\nSolo nativo\n"
-            fr_srt = "1\n00:00:01,100 --> 00:00:02,900\nBonjour tout le monde\n"
-            merged = ctx.subtitles.merge_dual_srt(es_srt, fr_srt)
-            self.assertIn('<font color="#B0BEC5">Hola mundo</font>\nBonjour tout le monde', merged)
-            self.assertIn('<font color="#B0BEC5">Solo nativo</font>', merged)
+            es_srt = "1\n00:00:01,000 --> 00:00:03,000\nHola mundo\n"
+            en_srt = "1\n00:00:01,100 --> 00:00:02,900\nHello world\n"
 
-            # Verify prepare_subtitles_for_playback builds Dual first and launch_stream attaches it
+            # Verify prepare_subtitles_for_playback downloads preferred language and launch_stream attaches it
             ctx.subtitles.fetch_subtitles_rich = lambda *a, **k: [
                 {"lang": "spa", "iso1": "es", "lang_name": "Espanol", "filename": "movie.es.srt", "url": "http://127.0.0.1/es.srt"},
-                {"lang": "fre", "iso1": "fr", "lang_name": "Frances", "filename": "movie.fr.srt", "url": "http://127.0.0.1/fr.srt"},
+                {"lang": "eng", "iso1": "en", "lang_name": "English", "filename": "movie.en.srt", "url": "http://127.0.0.1/en.srt"},
             ]
 
             def _fake_dl(url, filename=None):
                 p = os.path.join(ctx.subtitles._sub_temp_dir(), filename)
                 with open(p, "w", encoding="utf-8") as fh:
-                    fh.write(es_srt if "es.srt" in str(url) else fr_srt)
+                    fh.write(es_srt if "es.srt" in str(url) else en_srt)
                 return p
 
             ctx.subtitles.download_subtitle_file = _fake_dl
@@ -543,7 +539,7 @@ class TestPhase3UX(unittest.TestCase):
             self.assertEqual(len(ctx.env.played_urls), 1)
             _url, li = ctx.env.played_urls[0]
             self.assertTrue(li.subtitles)
-            self.assertIn("Dual [Gris ES - Abajo FR]", os.path.basename(li.subtitles[0]))
+            self.assertTrue(os.path.basename(li.subtitles[0]).endswith(".es.srt"))
             self.assertTrue(os.path.exists(li.subtitles[0]))
             r.cache.close()
 
@@ -559,8 +555,6 @@ class TestPhase3UX(unittest.TestCase):
             settings={
                 "priority_lang_1": "vo",
                 "subs_language": "en",
-                "subs_dual_enabled": "true",
-                "subs_learning_lang": "es",
             },
         ) as ctx:
             from resources.lib.mediacore.models import StreamRelease
@@ -588,10 +582,10 @@ class TestPhase3UX(unittest.TestCase):
             ctx.subtitles.download_subtitle_file = _fake_dl
             paths = ctx.subtitles.prepare_subtitles_for_playback("tt1234567", "movie")
             self.assertTrue(paths)
-            self.assertIn("Dual [Gris EN - Abajo ES]", os.path.basename(paths[0]))
+            self.assertTrue(os.path.basename(paths[0]).endswith(".en.srt"))
             with open(paths[0], "r", encoding="utf-8") as fh:
                 content = fh.read()
-            self.assertIn('<font color="#B0BEC5">Good morning</font>\nBuenos dias', content)
+            self.assertIn("Good morning", content)
 
     def test_torrserver_selects_matching_episode_from_season_pack_file_stats(self):
         with install_kodi_stubs(

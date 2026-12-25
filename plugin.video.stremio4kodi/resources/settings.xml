@@ -95,14 +95,10 @@
     </category>
 
     <category label="Subtítulos &amp; Reproductor">
-        <setting id="subs_enabled" type="bool" label="Habilitar OpenSubtitles v3 integrado" default="true"/>
-        <setting id="subs_language" type="labelenum" label="Tu idioma nativo (Subtítulos y línea superior gris en Dual)" values="es|en|fr|pt|de|it|hi|zh" default="es"/>
-        <setting id="subs_auto_download" type="bool" label="Pre-descargar subtítulos automáticamente al reproducir" default="true" enable="eq(-2,true)"/>
-        <setting id="subs_dual_enabled" type="bool" label="Subtítulo Dual bilingüe (Nativo gris arriba + Aprendizaje blanco abajo)" default="false" enable="eq(-3,true)"/>
-        <setting id="subs_learning_lang" type="labelenum" label="Idioma que aprendes / practicas (Línea inferior en Dual)" values="none|en|es|fr|pt|de|it|hi|zh" default="en" enable="eq(-1,true)"/>
-        <setting id="subs_addon_url" type="text" label="URL de OpenSubtitles" default="https://opensubtitles-v3.strem.io"/>
-        <setting id="subs_fallback_url" type="text" label="Addon(s) de subtítulos de respaldo (SubHero / SubDL / Wyzie, separados por ;;)" default="https://subhero.onrender.com"/>
-        <setting id="subs_auto_search_v2" type="bool" label="Auto-abrir buscador de subtítulos al reproducir" default="false"/>
+        <setting id="subs_enabled" type="bool" label="Habilitar subtítulos integrados (OpenSubtitles v3)" default="true"/>
+        <setting id="subs_language" type="labelenum" label="Idioma preferido de subtítulos" values="es|en|fr|pt|de|it|hi|zh" default="es" enable="eq(-1,true)"/>
+        <setting id="subs_auto_download" type="bool" label="Descargar subtítulos automáticamente al reproducir" default="true" enable="eq(-2,true)"/>
+        <setting id="subs_dual_translate" type="bool" label="Subtítulo Dual 1:1 (Inglés + traducción a tu idioma sin desfase)" default="false" enable="eq(-3,true)"/>
         <setting id="resume_enabled" type="bool" label="Habilitar reanudar reproducción (Continue Watching)" default="true"/>
         <setting id="skip_intro_mode" type="labelenum" label="Saltar Intro en series (TheIntroDB)" values="Auto|Preguntar|Desactivado" default="Auto"/>
         <setting id="skip_recap_enabled" type="bool" label="Saltar también resúmenes (Recap)" default="true" enable="!eq(-1,Desactivado)"/>

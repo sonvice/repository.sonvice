@@ -231,74 +231,56 @@ class TestIntroDBAndMultiSubtitles(unittest.TestCase):
             self.assertNotIn("WEBVTT", saved)
             self.assertIn("00:00:01,500 --> 00:00:04,250", saved)
 
-    def test_dual_srt_auto_aligns_constant_offset_and_fps_drift(self):
+    def test_dual_1to1_translated_srt_preserves_exact_timestamps_and_caches(self):
         with install_kodi_stubs(
             reload=("resources.lib.compat", "resources.lib.config", "resources.lib.subtitles"),
+            settings={"subs_language": "es", "subs_dual_translate": "true"},
         ) as ctx:
             submod = ctx.subtitles
+            en_srt = (
+                "1\n00:00:12,340 --> 00:00:15,100\nMaybe there's a chance\nI can find some ribbon\n\n"
+                "2\n00:00:16,000 --> 00:00:18,500\nGood idea\n"
+            )
+            calls = []
 
-            # Build 20-minute English V.O. track (23.976fps)
-            en_blocks = []
-            es_offset_blocks = []
-            es_pal_blocks = []
-            pal_scale = 25.0 / 23.976  # PAL sub runs faster (timestamps are smaller by 23.976/25)
-            for i in range(1, 25):
-                t_start = i * 45000  # every 45s up to 18 min
-                t_end = t_start + 2500
-                en_blocks.append(
-                    f"{i}\n{submod.format_srt_timestamp(t_start)} --> {submod.format_srt_timestamp(t_end)}\nEnglish line {i}"
-                )
-                # Case A: Spanish shifted +12.5 seconds late
-                es_offset_blocks.append(
-                    f"{i}\n{submod.format_srt_timestamp(t_start + 12500)} --> {submod.format_srt_timestamp(t_end + 12500)}\nLinea ES {i}"
-                )
-                # Case B: Spanish from PAL 25fps rip + 4s intro cut
-                pal_s = int((t_start - 4000) * pal_scale)
-                pal_e = int((t_end - 4000) * pal_scale)
-                es_pal_blocks.append(
-                    f"{i}\n{submod.format_srt_timestamp(pal_s)} --> {submod.format_srt_timestamp(pal_e)}\nLinea PAL {i}"
-                )
+            def fake_translate(lines, target_lang="es", source_lang="en"):
+                calls.append((list(lines), target_lang, source_lang))
+                mapping = {
+                    "Maybe there's a chance I can find some ribbon": "Quizas pueda encontrar algo de cinta",
+                    "Good idea": "Buena idea",
+                }
+                return [mapping.get(x, x) for x in lines]
 
-            en_srt = "\n\n".join(en_blocks) + "\n"
-            es_offset_srt = "\n\n".join(es_offset_blocks) + "\n"
-            es_pal_srt = "\n\n".join(es_pal_blocks) + "\n"
+            en_path = os.path.join(ctx.env.profile_dir, "alf_s01e01.en.srt")
+            with open(en_path, "w", encoding="utf-8") as fh:
+                fh.write(en_srt)
 
-            merged_off = submod.merge_dual_srt(es_offset_srt, en_srt)
-            self.assertIn('<font color="#B0BEC5">Linea ES 1</font>\nEnglish line 1', merged_off)
-            self.assertIn('<font color="#B0BEC5">Linea ES 20</font>\nEnglish line 20', merged_off)
+            dual_path = submod.build_translated_dual_srt_file(
+                en_path,
+                target_lang="es",
+                source_lang="en",
+                translate_batch_fn=fake_translate,
+            )
+            self.assertIsNotNone(dual_path)
+            self.assertEqual(len(calls), 1)
+            with open(dual_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
 
-            merged_pal = submod.merge_dual_srt(es_pal_srt, en_srt)
-            self.assertIn('<font color="#B0BEC5">Linea PAL 1</font>\nEnglish line 1', merged_pal)
-            self.assertIn('<font color="#B0BEC5">Linea PAL 24</font>\nEnglish line 24', merged_pal)
+            # Exact original timestamps preserved (0 ms desync)
+            self.assertIn("00:00:12,340 --> 00:00:15,100", content)
+            self.assertIn('<font color="#B0BEC5">Quizas pueda encontrar algo de cinta</font>\nMaybe there\'s a chance\nI can find some ribbon', content)
+            self.assertIn("00:00:16,000 --> 00:00:18,500", content)
+            self.assertIn('<font color="#B0BEC5">Buena idea</font>\nGood idea', content)
 
-    def test_pick_best_aligned_candidate_chooses_synced_spanish_over_mismatched_first(self):
-        with install_kodi_stubs(
-            reload=("resources.lib.compat", "resources.lib.config", "resources.lib.subtitles"),
-        ) as ctx:
-            submod = ctx.subtitles
-            tmp_dir = ctx.env.profile_dir
-
-            en_lines = []
-            es_bad_lines = []
-            es_good_lines = []
-            for i in range(1, 15):
-                t = i * 30000
-                en_lines.append(f"{i}\n{submod.format_srt_timestamp(t)} --> {submod.format_srt_timestamp(t + 2000)}\nEN {i}")
-                # Bad candidate has completely unrelated irregular timestamps
-                bad_t = i * 17300 + (i % 3) * 9000
-                es_bad_lines.append(f"{i}\n{submod.format_srt_timestamp(bad_t)} --> {submod.format_srt_timestamp(bad_t + 1800)}\nBAD {i}")
-                # Good candidate aligns with EN
-                es_good_lines.append(f"{i}\n{submod.format_srt_timestamp(t + 50)} --> {submod.format_srt_timestamp(t + 2050)}\nGOOD {i}")
-
-            en_path = os.path.join(tmp_dir, "en.srt")
-            bad_path = os.path.join(tmp_dir, "es_bad.srt")
-            good_path = os.path.join(tmp_dir, "es_good.srt")
-            for p, lines in ((en_path, en_lines), (bad_path, es_bad_lines), (good_path, es_good_lines)):
-                with open(p, "w", encoding="utf-8") as fh:
-                    fh.write("\n\n".join(lines) + "\n")
-
-            winner = submod._pick_best_aligned_candidate([bad_path, good_path], en_path)
-            self.assertEqual(winner, good_path)
+            # Second call reuses cached file without calling translator again
+            dual_path_2 = submod.build_translated_dual_srt_file(
+                en_path,
+                target_lang="es",
+                source_lang="en",
+                translate_batch_fn=fake_translate,
+            )
+            self.assertEqual(dual_path_2, dual_path)
+            self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

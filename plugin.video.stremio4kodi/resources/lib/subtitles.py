@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-Automatic Subtitle Search, Fetcher, Release Matcher & Bilingual Dual-SRT Builder.
+Robust Subtitle Search, Fetcher & Release Matcher.
 
-Queries OpenSubtitles v3 / REST APIs for all priority languages (with release
-token scoring for tighter sync) and supports merging two SRT tracks into a
-bilingual Dual Subtitle file for language learning.
+Queries OpenSubtitles v3 (zero-config Stremio endpoints) with automatic fallback
+to multi-source Stremio subtitle providers (e.g. SubHero) when the preferred
+language is missing, scores candidates by release token overlap, and converts
+WebVTT (.vtt) responses to standard SubRip (.srt) automatically.
 """
+import hashlib
 import json
 import os
 import re
@@ -81,9 +83,15 @@ _SUB_CODE_TO_ISO1 = {
     "kor": "ko", "ko": "ko",
 }
 
+_VTT_TIME_RE = re.compile(
+    r"(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})[^\n]*"
+)
+
 _SRT_TIME_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
 )
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def normalize_sub_iso(code):
@@ -183,17 +191,21 @@ def fetch_subtitles_rich(
 
     if priority_langs is None:
         try:
-            prio = list(Config.priority_languages() or ["es"])
+            sub_lang = normalize_sub_iso(Config.subs_language()) or "es"
+            prio = [sub_lang]
+            for code in Config.priority_languages() or []:
+                iso = normalize_sub_iso(code)
+                if iso and iso != "vo" and iso not in prio:
+                    prio.append(iso)
         except Exception:
             prio = ["es", "en"]
     else:
-        prio = [normalize_sub_iso(c) for c in priority_langs if c]
+        prio = [normalize_sub_iso(c) for c in priority_langs if c and c != "vo"]
     if "en" not in prio:
         prio.append("en")
-    primary_iso = next((c for c in prio if c and c != "vo"), "es")
+    primary_iso = prio[0] if prio else "es"
 
     providers = _collect_subtitle_providers()
-
     results = []
     seen_urls = set()
 
@@ -274,13 +286,7 @@ def fetch_subtitles(imdb_id, media_type="movie", season=None, episode=None, time
     return [r["url"] for r in rich if r.get("iso1") in ("es", "en")]
 
 
-# Alias for backwards compatibility
 fetch_spanish_subtitles = fetch_subtitles
-
-
-_VTT_TIME_RE = re.compile(
-    r"(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})[^\n]*"
-)
 
 
 def vtt_to_srt(vtt_text):
@@ -356,6 +362,22 @@ def download_subtitle_file(url, filename=None):
         return None
 
 
+def apply_subtitle_to_player(local_path):
+    """Inject and enable a local subtitle file into the active Kodi Player."""
+    try:
+        import xbmc
+        player = xbmc.Player()
+        if player.isPlaying():
+            player.setSubtitles(local_path)
+            player.showSubtitles(True)
+            log(f"Subtitle injected to active player: {local_path}", level="info")
+            return True
+        return False
+    except Exception as e:
+        log(f"Error injecting subtitle to player: {e}", level="error")
+        return False
+
+
 def _to_ms(h, m, s, ms):
     ms_pad = str(ms).ljust(3, "0")[:3]
     return ((int(h) * 3600) + (int(m) * 60) + int(s)) * 1000 + int(ms_pad)
@@ -371,7 +393,7 @@ def format_srt_timestamp(ms):
 
 
 def parse_srt_cues(srt_text):
-    """Parse raw SRT text into chronologically sorted ``[(start_ms, end_ms, clean_text)]``."""
+    """Parse raw SRT text into chronologically sorted ``[(start_ms, end_ms, body)]``."""
     if not srt_text:
         return []
     text = str(srt_text).lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
@@ -390,216 +412,11 @@ def parse_srt_cues(srt_text):
             continue
         start_ms = _to_ms(*m.groups()[:4])
         end_ms = _to_ms(*m.groups()[4:])
-        body_lines = lines[ts_idx + 1:]
-        if not body_lines:
-            continue
-        body = "\n".join(body_lines).strip()
+        body = "\n".join(lines[ts_idx + 1:]).strip()
         if body:
             cues.append((start_ms, max(start_ms + 200, end_ms), body))
     cues.sort(key=lambda c: c[0])
     return cues
-
-
-_FPS_ALIGNMENT_SCALES = (
-    1.0,
-    23.976 / 25.0,   # PAL 25fps -> NTSC 23.976fps
-    25.0 / 23.976,   # NTSC 23.976fps -> PAL 25fps
-    23.976 / 24.0,   # 24fps -> 23.976fps
-    24.0 / 23.976,   # 23.976fps -> 24fps
-)
-
-
-def _score_alignment(primary_cues, ref_cues, scale=1.0, offset_ms=0.0, tolerance_ms=350):
-    """Fast O(N+M) sweep measuring what fraction of ref_cues align with transformed primary_cues."""
-    if not primary_cues or not ref_cues:
-        return 0.0, 0
-    matched = 0
-    p_idx = 0
-    num_p = len(primary_cues)
-    for r_start, r_end, _ in ref_cues:
-        while p_idx < num_p and (primary_cues[p_idx][1] * scale + offset_ms) < (r_start - tolerance_ms):
-            p_idx += 1
-        scan = p_idx
-        found = False
-        while scan < num_p:
-            p_start = primary_cues[scan][0] * scale + offset_ms
-            p_end = primary_cues[scan][1] * scale + offset_ms
-            if p_start > r_end + tolerance_ms:
-                break
-            overlap = min(r_end, p_end) - max(r_start, p_start)
-            if overlap > 0 or abs(p_start - r_start) <= tolerance_ms:
-                found = True
-                break
-            scan += 1
-        if found:
-            matched += 1
-    return matched / float(len(ref_cues)), matched
-
-
-def _sample_evenly(items, limit=120):
-    if len(items) <= limit:
-        return items
-    step = len(items) / float(limit)
-    return [items[int(i * step)] for i in range(limit)]
-
-
-def estimate_cue_alignment(primary_cues, ref_cues, max_offset_ms=120000):
-    """
-    Estimate best (scale, offset_ms, best_ratio, raw_ratio) to align primary_cues to ref_cues.
-    Handles constant intro/recap offsets and PAL/NTSC FPS drift (25 <-> 23.976).
-    """
-    if len(primary_cues) < 5 or len(ref_cues) < 5:
-        raw_ratio, _ = _score_alignment(primary_cues, ref_cues, 1.0, 0.0)
-        return 1.0, 0.0, raw_ratio, raw_ratio
-
-    raw_ratio, _ = _score_alignment(primary_cues, ref_cues, 1.0, 0.0)
-    if raw_ratio >= 0.72:
-        return 1.0, 0.0, raw_ratio, raw_ratio
-
-    p_sample = _sample_evenly(primary_cues, 120)
-    r_sample = _sample_evenly(ref_cues, 120)
-
-    best_scale = 1.0
-    best_offset = 0.0
-    best_ratio = raw_ratio
-    bucket_ms = 500
-
-    for scale in _FPS_ALIGNMENT_SCALES:
-        hist = {}
-        for r_start, _, _ in r_sample:
-            for p_start, _, _ in p_sample:
-                dt = r_start - (p_start * scale)
-                if -max_offset_ms <= dt <= max_offset_ms:
-                    b = int(round(dt / bucket_ms))
-                    hist[b] = hist.get(b, 0) + 1
-        if not hist:
-            continue
-
-        top_buckets = sorted(hist.items(), key=lambda kv: kv[1], reverse=True)[:3]
-        candidate_offsets = [b * bucket_ms for b, _ in top_buckets]
-        if scale == 1.0 and 0 not in candidate_offsets:
-            candidate_offsets.append(0)
-
-        for approx_off in candidate_offsets:
-            # Refine offset using median of pairwise diffs near the histogram peak
-            near = []
-            for r_start, _, _ in r_sample:
-                for p_start, _, _ in p_sample:
-                    dt = r_start - (p_start * scale)
-                    if abs(dt - approx_off) <= 750:
-                        near.append(dt)
-            if near:
-                near.sort()
-                refined_off = near[len(near) // 2]
-            else:
-                refined_off = float(approx_off)
-
-            ratio, _ = _score_alignment(primary_cues, ref_cues, scale, refined_off)
-            if ratio > best_ratio + 0.005:
-                best_ratio = ratio
-                best_scale = scale
-                best_offset = refined_off
-
-    # Fine-tune best offset in +/- 200ms steps
-    if best_ratio > raw_ratio:
-        base_off = best_offset
-        for delta in (-400, -200, 200, 400):
-            cand_off = base_off + delta
-            ratio, _ = _score_alignment(primary_cues, ref_cues, best_scale, cand_off)
-            if ratio > best_ratio + 0.002:
-                best_ratio = ratio
-                best_offset = cand_off
-
-    if best_ratio >= raw_ratio + 0.12 and best_ratio >= 0.25:
-        return best_scale, best_offset, best_ratio, raw_ratio
-    return 1.0, 0.0, raw_ratio, raw_ratio
-
-
-def align_cues_to_reference(primary_cues, ref_cues):
-    """Return time-aligned copy of primary_cues (or original if already synced / no clear gain)."""
-    scale, offset_ms, best_ratio, raw_ratio = estimate_cue_alignment(primary_cues, ref_cues)
-    if scale == 1.0 and offset_ms == 0.0:
-        return primary_cues, (1.0, 0.0, raw_ratio, raw_ratio)
-
-    aligned = []
-    for p_start, p_end, p_text in primary_cues:
-        new_start = max(0, int(round(p_start * scale + offset_ms)))
-        new_end = max(new_start + 200, int(round(p_end * scale + offset_ms)))
-        aligned.append((new_start, new_end, p_text))
-    aligned.sort(key=lambda c: c[0])
-    log(
-        f"Dual subtitle auto-aligned: scale={scale:.5f}, offset={offset_ms:+.0f}ms "
-        f"(match {raw_ratio * 100:.0f}% -> {best_ratio * 100:.0f}%)",
-        level="info",
-    )
-    return aligned, (scale, offset_ms, best_ratio, raw_ratio)
-
-
-def merge_dual_srt(primary_srt_text, learning_srt_text, tolerance_ms=120, auto_align=True):
-    """Merge native (top grey) and learning (bottom bright) SRT tracks cleanly cue-by-cue."""
-    primary_cues = parse_srt_cues(primary_srt_text)
-    learning_cues = parse_srt_cues(learning_srt_text)
-    if not primary_cues and not learning_cues:
-        return ""
-    if not learning_cues:
-        return primary_srt_text or ""
-    if not primary_cues:
-        return learning_srt_text or ""
-
-    effective_tol = tolerance_ms
-    if auto_align:
-        primary_cues, (scale, offset_ms, _best_r, _raw_r) = align_cues_to_reference(primary_cues, learning_cues)
-        if scale != 1.0 or offset_ms != 0.0:
-            effective_tol = max(tolerance_ms, 280)
-
-    # Assign each primary cue to its single best-overlapping learning cue (prevents cross-scene bleed)
-    learning_matches = {i: [] for i in range(len(learning_cues))}
-    used_primary = set()
-    l_idx = 0
-    num_l = len(learning_cues)
-
-    for p_i, (p_start, p_end, p_text) in enumerate(primary_cues):
-        while l_idx < num_l and learning_cues[l_idx][1] < p_start - effective_tol:
-            l_idx += 1
-
-        best_l = None
-        best_score = -1
-        scan = l_idx
-        while scan < num_l and learning_cues[scan][0] <= p_end + effective_tol:
-            l_start, l_end, _ = learning_cues[scan]
-            overlap = min(l_end, p_end) - max(l_start, p_start)
-            start_diff = abs(p_start - l_start)
-            if overlap > 0 or start_diff <= effective_tol:
-                score = overlap if overlap > 0 else (effective_tol - start_diff)
-                if score > best_score:
-                    best_score = score
-                    best_l = scan
-            scan += 1
-
-        if best_l is not None:
-            learning_matches[best_l].append(p_text)
-            used_primary.add(p_i)
-
-    merged = []
-    for l_i, (l_start, l_end, l_text) in enumerate(learning_cues):
-        matched_texts = learning_matches[l_i]
-        if matched_texts:
-            p_joined = " ".join(t.replace("\n", " ") for t in matched_texts[:2]).strip()
-            combined = f'<font color="#B0BEC5">{p_joined}</font>\n{l_text}'
-        else:
-            combined = l_text
-        merged.append((l_start, l_end, combined))
-
-    # Preserve unmatched native-language cues so no dialogue is omitted
-    for idx, (p_start, p_end, p_text) in enumerate(primary_cues):
-        if idx not in used_primary:
-            merged.append((p_start, p_end, f'<font color="#B0BEC5">{p_text}</font>'))
-
-    merged.sort(key=lambda c: (c[0], c[1]))
-    out = []
-    for num, (start_ms, end_ms, body) in enumerate(merged, 1):
-        out.append(f"{num}\n{format_srt_timestamp(start_ms)} --> {format_srt_timestamp(end_ms)}\n{body}")
-    return "\n\n".join(out) + "\n"
 
 
 def _read_srt_text(path):
@@ -612,68 +429,171 @@ def _read_srt_text(path):
     return ""
 
 
-def build_dual_subtitle_file(primary_path, learning_path, output_name="Dual - Bilingual.srt"):
-    """Build and write a merged Dual SRT file on disk, returning its path or None."""
-    if not primary_path or not learning_path:
+def _translate_text_batch(lines, target_lang="es", source_lang="en", timeout=6.0):
+    """
+    Translate a list of single-line cue texts 1:1 using the public Google Translate GTX endpoint.
+    Returns a list of translated strings with the exact same length as ``lines`` (empty string on miss).
+    """
+    if not lines:
+        return []
+    cleaned = [re.sub(r"\s+", " ", _HTML_TAG_RE.sub("", ln or "")).strip() for ln in lines]
+    joined = "\n".join(cleaned)
+    if not joined.strip():
+        return [""] * len(lines)
+
+    params = urllib.parse.urlencode({
+        "client": "gtx",
+        "sl": source_lang or "auto",
+        "tl": target_lang or "es",
+        "dt": "t",
+    })
+    url = f"https://translate.googleapis.com/translate_a/single?{params}"
+    body = urllib.parse.urlencode({"q": joined}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
+
+    if not isinstance(data, list) or not data or not isinstance(data[0], list):
+        return [""] * len(lines)
+
+    full_translated = "".join(
+        str(seg[0]) for seg in data[0] if isinstance(seg, list) and seg and seg[0]
+    )
+    out_lines = [ln.strip() for ln in full_translated.replace("\r\n", "\n").split("\n")]
+    if len(out_lines) == len(lines):
+        return out_lines
+
+    # Fallback: pad/truncate safely only if line count matches closely; otherwise return empty to avoid misalignment
+    if abs(len(out_lines) - len(lines)) <= 1 and len(lines) > 2:
+        if len(out_lines) < len(lines):
+            out_lines.extend([""] * (len(lines) - len(out_lines)))
+        return out_lines[:len(lines)]
+    return [""] * len(lines)
+
+
+def build_translated_dual_srt(
+    source_srt_text,
+    target_lang="es",
+    source_lang="en",
+    translate_batch_fn=None,
+    batch_size=28,
+    max_chars_per_batch=2600,
+):
+    """
+    Create a 100% synced 1:1 Dual SRT by translating each cue of ``source_srt_text``
+    while keeping the exact original timestamps (0 ms desync).
+    """
+    cues = parse_srt_cues(source_srt_text)
+    if not cues:
+        return ""
+
+    translator = translate_batch_fn or _translate_text_batch
+
+    # Chunk cues into bounded character batches
+    batches = []
+    cur_indices = []
+    cur_texts = []
+    cur_chars = 0
+    for idx, (_s, _e, body) in enumerate(cues):
+        flat = re.sub(r"\s+", " ", _HTML_TAG_RE.sub("", body)).strip()
+        if cur_texts and (len(cur_texts) >= batch_size or cur_chars + len(flat) > max_chars_per_batch):
+            batches.append((cur_indices, cur_texts))
+            cur_indices = []
+            cur_texts = []
+            cur_chars = 0
+        cur_indices.append(idx)
+        cur_texts.append(flat)
+        cur_chars += len(flat) + 1
+    if cur_texts:
+        batches.append((cur_indices, cur_texts))
+
+    translations = [""] * len(cues)
+
+    def _run_batch(item):
+        indices, texts = item
+        try:
+            res = translator(texts, target_lang=target_lang, source_lang=source_lang)
+            return indices, res
+        except Exception as exc:
+            log(f"Dual 1:1 subtitle batch translate notice: {type(exc).__name__}", level="debug")
+            return indices, [""] * len(texts)
+
+    from resources.lib.fanout import collect_bounded
+
+    results = collect_bounded(_run_batch, batches, max_workers=min(4, max(1, len(batches))))
+    translated_count = 0
+    for indices, trans_list in results:
+        if not isinstance(trans_list, (list, tuple)):
+            continue
+        for idx, tr in zip(indices, trans_list):
+            tr_clean = str(tr or "").strip()
+            if tr_clean:
+                translations[idx] = tr_clean
+                translated_count += 1
+
+    if translated_count == 0:
+        return ""
+
+    out_blocks = []
+    for num, ((start_ms, end_ms, orig_body), tr_text) in enumerate(zip(cues, translations), 1):
+        orig_flat = re.sub(r"\s+", " ", _HTML_TAG_RE.sub("", orig_body)).strip()
+        if tr_text and tr_text.lower() != orig_flat.lower():
+            combined = f'<font color="#B0BEC5">{tr_text}</font>\n{orig_body}'
+        else:
+            combined = orig_body
+        out_blocks.append(f"{num}\n{format_srt_timestamp(start_ms)} --> {format_srt_timestamp(end_ms)}\n{combined}")
+    return "\n\n".join(out_blocks) + "\n"
+
+
+def build_translated_dual_srt_file(
+    source_path,
+    target_lang="es",
+    source_lang="en",
+    output_name=None,
+    translate_batch_fn=None,
+):
+    """Build (or reuse cached) 1:1 translated Dual SRT file on disk from ``source_path``."""
+    if not source_path or not os.path.exists(source_path):
         return None
-    if not (os.path.exists(primary_path) and os.path.exists(learning_path)):
+    raw = _read_srt_text(source_path)
+    if not raw.strip():
         return None
 
-    p_text = _read_srt_text(primary_path)
-    l_text = _read_srt_text(learning_path)
-    merged = merge_dual_srt(p_text, l_text)
-    if not merged:
-        return None
-
-    safe_name = re.sub(r'[\\/*?:"<>|]', "", output_name or "Dual.srt")
+    sig = hashlib.sha1(f"{target_lang}:{raw}".encode("utf-8", errors="ignore")).hexdigest()[:12]
+    safe_name = re.sub(
+        r'[\\/*?:"<>|]',
+        "",
+        output_name or f"Dual 1-1 [{target_lang.upper()} + {source_lang.upper()}] - {sig}.srt",
+    )
     if not safe_name.lower().endswith(".srt"):
         safe_name += ".srt"
     out_path = os.path.join(_sub_temp_dir(), safe_name)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(merged)
-    return out_path
 
+    if os.path.exists(out_path) and os.path.getsize(out_path) > 32:
+        log(f"Reusing cached 1:1 Dual SRT: {out_path}", level="info")
+        return out_path
 
-def apply_subtitle_to_player(local_path):
-    """Inject and enable a local subtitle file into the active Kodi Player."""
-    try:
-        import xbmc
-        player = xbmc.Player()
-        if player.isPlaying():
-            player.setSubtitles(local_path)
-            player.showSubtitles(True)
-            log(f"Subtitle injected to active player: {local_path}", level="info")
-            return True
-        return False
-    except Exception as e:
-        log(f"Error injecting subtitle to player: {e}", level="error")
-        return False
-
-
-def _pick_best_aligned_candidate(candidate_paths, reference_path):
-    """Choose the native subtitle file that best aligns temporally with the reference track."""
-    if not candidate_paths:
+    merged = build_translated_dual_srt(
+        raw,
+        target_lang=target_lang,
+        source_lang=source_lang,
+        translate_batch_fn=translate_batch_fn,
+    )
+    if not merged:
         return None
-    if len(candidate_paths) == 1 or not reference_path or not os.path.exists(reference_path):
-        return candidate_paths[0]
 
-    ref_cues = parse_srt_cues(_read_srt_text(reference_path))
-    if len(ref_cues) < 5:
-        return candidate_paths[0]
-
-    best_path = candidate_paths[0]
-    best_score = -1.0
-    for path in candidate_paths:
-        cues = parse_srt_cues(_read_srt_text(path))
-        if not cues:
-            continue
-        _scale, _off, aligned_ratio, raw_ratio = estimate_cue_alignment(cues, ref_cues)
-        # Prefer naturally synced tracks (raw_ratio bonus), then highest aligned match ratio
-        score = aligned_ratio + (0.20 * raw_ratio)
-        if score > best_score:
-            best_score = score
-            best_path = path
-    return best_path
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(merged)
+    log(f"Built 1:1 translated Dual SRT: {out_path}", level="info")
+    return out_path
 
 
 def prepare_subtitles_for_playback(
@@ -684,20 +604,17 @@ def prepare_subtitles_for_playback(
     max_per_lang=1,
     preferred_release="",
     langs=None,
-    dual_enabled=None,
-    learning_lang=None,
     native_lang=None,
+    dual_translate=None,
 ):
-    """Fetch and download subtitles for configured native + learning + priority languages."""
+    """Fetch and download the best matching subtitle(s) for configured preferred language(s)."""
     from resources.lib.fanout import collect_bounded
 
-    native_iso = normalize_sub_iso(native_lang if native_lang is not None else Config.subs_language()) or "es"
-    dual_on = Config.subs_dual_enabled() if dual_enabled is None else bool(dual_enabled)
-    learn_iso = normalize_sub_iso(learning_lang if learning_lang is not None else Config.subs_learning_lang())
-
-    target_langs = [native_iso]
-    if dual_on and learn_iso and learn_iso not in target_langs:
-        target_langs.append(learn_iso)
+    primary_iso = normalize_sub_iso(native_lang if native_lang is not None else Config.subs_language()) or "es"
+    dual_1to1 = Config.subs_dual_translate() if dual_translate is None else bool(dual_translate)
+    target_langs = [primary_iso]
+    if dual_1to1 and "en" not in target_langs:
+        target_langs.append("en")
 
     extra_langs = langs if langs is not None else Config.priority_languages()
     for code in extra_langs:
@@ -722,52 +639,46 @@ def prepare_subtitles_for_playback(
     selected = []
     for iso in target_langs:
         matches = [s for s in rich_subs if (s.get("iso1") or normalize_sub_iso(s.get("lang"))) == iso]
-        # In Dual mode, fetch up to 3 native-language candidates so we can pick the one best synced to V.O.
-        take = max(max_per_lang, 3) if (dual_on and learn_iso and learn_iso != native_iso and iso == native_iso) else max_per_lang
-        selected.extend(matches[:take])
+        selected.extend(matches[:max_per_lang])
 
     if not selected:
         return []
 
-    def _worker(idx_and_sub):
-        idx, s = idx_and_sub
+    def _worker(s):
         fn = s.get("filename", "")
         clean_fn = re.sub(r"\.srt$", "", fn, flags=re.I)
         clean_fn = re.sub(r"[^\w\.\-\s]", "", clean_fn).strip()[:45]
         lang = s.get("iso1") or s.get("lang") or "sub"
         lang_name = s.get("lang_name", "Subtitulo")
-        suffix = f"_{idx}" if idx > 0 else ""
-        target_name = f"{lang_name} - {clean_fn}{suffix}.{lang}.srt"
-        path = download_subtitle_file(s.get("url"), target_name)
-        return (lang, path)
+        target_name = f"{lang_name} - {clean_fn}.{lang}.srt"
+        return (lang, download_subtitle_file(s.get("url"), target_name))
 
     downloaded_paths = []
-    by_iso_list = {}
+    by_iso = {}
     try:
         results = collect_bounded(
             _worker,
-            list(enumerate(selected)),
-            max_workers=min(4, len(selected)),
+            selected,
+            max_workers=min(3, len(selected)),
             on_error=lambda _s, exc: log(f"Subtitle worker error: {exc}", level="debug"),
         )
         for iso, p in results:
             if p and os.path.exists(p):
-                by_iso_list.setdefault(iso, []).append(p)
-                if len(by_iso_list[iso]) <= max_per_lang:
-                    downloaded_paths.append(p)
+                downloaded_paths.append(p)
+                if iso not in by_iso:
+                    by_iso[iso] = p
     except Exception as e:
         log(f"Error in prepare_subtitles_for_playback: {e}", level="debug")
 
-    if dual_on and learn_iso and learn_iso != native_iso:
-        native_candidates = by_iso_list.get(native_iso) or []
-        learn_candidates = by_iso_list.get(learn_iso) or []
-        if native_candidates and learn_candidates:
-            best_native = _pick_best_aligned_candidate(native_candidates, learn_candidates[0])
-            if best_native and best_native not in downloaded_paths:
-                downloaded_paths.insert(0, best_native)
-            dual_name = f"Dual [Gris {native_iso.upper()} - Abajo {learn_iso.upper()}] - {imdb_id.split(':')[0]}.srt"
-            dual_path = build_dual_subtitle_file(best_native, learn_candidates[0], output_name=dual_name)
-            if dual_path:
-                downloaded_paths.insert(0, dual_path)
+    if dual_1to1 and primary_iso != "en" and "en" in by_iso:
+        dual_name = f"Dual 1-1 [{primary_iso.upper()} + EN] - {imdb_id.split(':')[0]}.srt"
+        dual_path = build_translated_dual_srt_file(
+            by_iso["en"],
+            target_lang=primary_iso,
+            source_lang="en",
+            output_name=dual_name,
+        )
+        if dual_path:
+            downloaded_paths.insert(0, dual_path)
 
     return downloaded_paths

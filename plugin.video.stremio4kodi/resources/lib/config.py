@@ -312,29 +312,21 @@ class Config(metaclass=_LazyPathMeta):
         return compat.setting_bool("subs_enabled", True)
 
     @staticmethod
-    def subs_auto_search():
-        return compat.setting_bool("subs_auto_search_v2", False)
-
-    @staticmethod
     def subs_auto_download():
         return compat.setting_bool("subs_auto_download", True)
-
-    @staticmethod
-    def subs_dual_enabled():
-        return compat.setting_bool("subs_dual_enabled", False)
-
-    @staticmethod
-    def subs_learning_lang():
-        val = compat.setting_str("subs_learning_lang", "en").strip().lower()
-        return "" if val in ("", "none") else val
 
     @staticmethod
     def subs_language():
         return compat.setting_str("subs_language", "es").strip().lower() or "es"
 
     @staticmethod
-    def subs_fallback_url():
-        return compat.setting_str("subs_fallback_url", "https://subhero.onrender.com").strip()
+    def subs_dual_translate():
+        return compat.setting_bool("subs_dual_translate", False)
+
+    @staticmethod
+    def subs_addon_url():
+        val = compat.setting_str("subs_addon_url", "https://opensubtitles-v3.strem.io")
+        return val.rstrip("/")
 
     # ── Playback ───────────────────────────────────────────
     @staticmethod
@@ -420,15 +412,6 @@ class Config(metaclass=_LazyPathMeta):
             "streaming_catalogs_url",
             "https://7a82163c306e-stremio-netflix-catalog-addon.baby-beamup.club",
         )
-        return val.rstrip("/")
-
-    @staticmethod
-    def subs_enabled():
-        return compat.setting_bool("subs_enabled", True)
-
-    @staticmethod
-    def subs_addon_url():
-        val = compat.setting_str("subs_addon_url", "https://opensubtitles-v3.strem.io")
         return val.rstrip("/")
 
     # ── AceStream ──────────────────────────────────────────

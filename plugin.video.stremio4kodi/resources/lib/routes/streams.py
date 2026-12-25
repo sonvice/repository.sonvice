@@ -586,7 +586,6 @@ def search_subtitles(router):
 
     from resources.lib.subtitles import (
         apply_subtitle_to_player,
-        build_dual_subtitle_file,
         download_subtitle_file,
         fetch_subtitles_rich,
         normalize_sub_iso,
@@ -625,10 +624,6 @@ def search_subtitles(router):
         options.append(f"[{iso.upper()}] {name} ({len(bucket)} disponibles)")
         option_buckets.append(bucket)
 
-    dual_idx = None
-    if len(option_buckets) >= 2:
-        dual_idx = len(options)
-        options.append("[COLOR cyan]Generar Subtitulo Dual (Bilingue: Nativo + Objetivo)[/COLOR]")
     options.append(f"Ver todos ({len(subs)} subtitulos)")
     option_buckets.append(subs)
 
@@ -637,30 +632,7 @@ def search_subtitles(router):
         idx = xbmcgui.Dialog().select("Filtrar por idioma (OpenSubtitles)", options)
         if idx == -1:
             return
-        if dual_idx is not None and idx == dual_idx:
-            lang_labels = [o for i, o in enumerate(options) if i < dual_idx]
-            p_i = xbmcgui.Dialog().select("Paso 1/2: Tu idioma NATIVO (linea superior gris)", lang_labels)
-            if p_i < 0:
-                return
-            l_i = xbmcgui.Dialog().select("Paso 2/2: Idioma que APRENDES (linea inferior)", lang_labels)
-            if l_i < 0:
-                return
-            p_sub = option_buckets[p_i][0]
-            l_sub = option_buckets[l_i][0]
-            p_path = download_subtitle_file(p_sub.get("url"), f"p_{p_sub.get('filename', '1.srt')}")
-            l_path = download_subtitle_file(l_sub.get("url"), f"l_{l_sub.get('filename', '2.srt')}")
-            dual_path = build_dual_subtitle_file(p_path, l_path, output_name=f"Dual - {title or imdb_id}.srt")
-            if not dual_path:
-                ui.show_notification("No se pudo generar el subtitulo dual.", icon=xbmcgui.NOTIFICATION_ERROR)
-                return
-            router.cache.set(f"selected_sub_{imdb_id}", dual_path, ttl=86400)
-            if apply_subtitle_to_player(dual_path):
-                ui.show_notification("Subtitulo Dual activado en el reproductor.")
-            else:
-                ui.show_notification("Subtitulo Dual guardado para reproduccion.")
-            return
-        bucket_idx = idx if (dual_idx is None or idx < dual_idx) else (idx - 1)
-        selected_subs = option_buckets[bucket_idx]
+        selected_subs = option_buckets[idx]
 
     items = []
     for s in selected_subs:

@@ -139,16 +139,7 @@ def handle_search(handle, params):
         xbmcplugin.endOfDirectory(handle)
         return
 
-    # Filter / sort by requested languages if specified
-    def _rank(item):
-        lang = item.get("lang", "").lower()
-        if lang in ("spa", "es", "spl", "lat"):
-            return 0
-        if lang in ("eng", "en"):
-            return 1
-        return 2
-
-    subs.sort(key=_rank)
+    # fetch_subtitles_rich already sorts by Config.subs_language() + priority_languages() + release match
 
     for s in subs:
         lang_code = s.get("lang", "").lower()

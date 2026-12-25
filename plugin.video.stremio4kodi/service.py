@@ -29,7 +29,6 @@ class PlaybackMonitor(xbmc.Player):
         super().__init__()
         self.cache = cache
         self._playing = False
-        self._subs_searched = False
         self._last_scrobble_time = 0
         self._last_pos = 0.0
         self._last_dur = 0.0
@@ -59,7 +58,6 @@ class PlaybackMonitor(xbmc.Player):
             self.cache.delete("_playback_finished_naturally")
         except Exception:
             pass
-        self._subs_searched = False
         self._auto_next_lock = False
         self._auto_next_notified = False
         self._auto_next_in_progress = False
@@ -336,14 +334,6 @@ class PlaybackMonitor(xbmc.Player):
             return
 
         try:
-            # Auto-search subtitles once
-            if not self._subs_searched and Config.subs_auto_search():
-                if self.isPlaying() and self.getTime() > 5:
-                    self._subs_searched = True
-                    # Trigger Kodi's built-in subtitle search
-                    xbmc.executebuiltin("ActivateWindow(SubtitleSearch)")
-                    log("Auto subtitle search triggered", level="info")
-
             # Save position periodically
             self._save_position()
 
